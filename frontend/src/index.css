@@ -163,8 +163,8 @@ html[data-theme="dark"] {
 }
 
 html[data-theme="light"] {
-  --background: #eef2f7;
-  --foreground: #172033;
+  --background: #f5f7fb;
+  --foreground: #111827;
   --card: #ffffff;
   --card-foreground: #172033;
   --popover: #ffffff;
@@ -174,11 +174,11 @@ html[data-theme="light"] {
   --secondary: #e2e8f0;
   --secondary-foreground: #172033;
   --muted: #e8edf3;
-  --muted-foreground: #526078;
+  --muted-foreground: #3f4d63;
   --accent: #dbeafe;
   --accent-foreground: #172033;
-  --border: #cbd5e1;
-  --input: #cbd5e1;
+  --border: #b8c4d3;
+  --input: #aab8ca;
   --ring: #1d4ed8;
   --sidebar: #ffffff;
   --sidebar-foreground: #1c2744;
@@ -219,3 +219,17 @@ html[data-theme="light"] {
   outline-offset: 2px;
 }
 @media(prefers-reduced-motion:reduce){.hunting-workspace *{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+
+html[data-theme="light"] .hunting-workspace button:not(:disabled):hover, html[data-theme="light"] button:not(:disabled):hover { border-color: #1d4ed8; }
+html[data-theme="light"] .hunting-workspace button:focus-visible, html[data-theme="light"] button:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
+html[data-theme="light"] input, html[data-theme="light"] select, html[data-theme="light"] textarea { background-color: #fff; border-color: #aab8ca; color: #111827; }
+html[data-theme="light"] input::placeholder, html[data-theme="light"] textarea::placeholder { color: #64748b; opacity: 1; }
+
+
+/* High-signal controls for forensic workflows in both themes. */
+html[data-theme="dark"] .hunting-workspace :is(button, [role="button"], input, select, textarea) { border-color: #52525b; }
+html[data-theme="dark"] .hunting-workspace :is(button, [role="button"]):hover:not(:disabled) { background: #27272a; border-color: #38bdf8; color: #f8fafc; box-shadow: 0 0 0 1px rgba(56,189,248,.35); }
+html[data-theme="dark"] .hunting-workspace :is(button, [role="button"]):focus-visible, html[data-theme="dark"] .hunting-workspace :is(input, select, textarea):focus-visible { outline: 3px solid #38bdf8; outline-offset: 2px; }
+html[data-theme="dark"] .hunting-workspace .border { border-color: #52525b; }
+html[data-theme="dark"] .hunting-workspace .bg-card { box-shadow: 0 1px 0 rgba(255,255,255,.04), 0 8px 24px rgba(0,0,0,.22); }
+html[data-theme="light"] .hunting-workspace :is(button, [role="button"]):hover:not(:disabled) { box-shadow: 0 0 0 1px rgba(29,78,216,.25); }

@@ -1323,48 +1323,6 @@ def _depth_ldap(conn: Connection, base: str, findings: list[dict[str, Any]], cou
         })
 
 
-def _trust_assessment(attributes: Any, trust_type: Any, direction: Any, encryption: Any = None) -> dict[str, Any]:
-    """Interpret public TDO metadata; never infer negotiated crypto or effective SID policy."""
-    def number(value: Any) -> int | None:
-        if value is None or value == "" or isinstance(value, bool):
-            return None
-        try:
-            result = int(value)
-            return result if 0 <= result <= 0xffffffff else None
-        except (TypeError, ValueError, OverflowError):
-            return None
-    flags, kind, flow, enc = map(number, (attributes, trust_type, direction, encryption))
-    issues: list[dict[str, str]] = []
-    def add(code: str, severity: str, title: str, detail: str) -> None:
-        issues.append({"code": code, "severity": severity, "title": title, "detail": detail})
-    within = bool(flags & 0x20) if flags is not None else None
-    forest = bool(flags & 0x8) if flags is not None else None
-    quarantine = bool(flags & 0x4) if flags is not None else None
-    selective = bool(flags & 0x10) if flags is not None else None
-    contradictory = within is True and forest is True
-    trust_kind = "неизвестно" if flags is None or kind is None or contradictory else "MIT Kerberos" if kind == 3 else "внутри леса" if within else "лес" if forest else "внешнее" if kind == 2 else "downlevel" if kind == 1 else "неизвестно"
-    # Quarantine is NOT a generic on/off switch for SID filtering at forest boundaries.
-    sid = "unknown" if flags is None or kind is None or contradictory else "quarantine" if quarantine else "within_forest" if within else "forest_boundary" if forest else "external_no_quarantine" if kind == 2 else "unknown"
-    if flags is None or kind is None or flow not in (1, 2, 3) or contradictory:
-        add("trust_metadata", "info", "Неполные или противоречивые атрибуты доверия", "Нельзя сделать заключение о безопасности без trustAttributes, trustType и trustDirection.")
-    if sid == "external_no_quarantine":
-        add("trust_sid_filter", "high", "Внешнее доверие без флага карантина SID", "trustType=2, WITHIN_FOREST и FOREST_TRANSITIVE не заданы, QUARANTINED_DOMAIN=0. Требуется проверка SIDHistory и направления доверия; это не доказательство эксплуатации.")
-    if forest and flags is not None and flags & 0x40:
-        add("trust_treat_external", "medium", "Доверие лесов помечено TREAT_AS_EXTERNAL", "Флаг 0x40 меняет обработку SID на границе лесов. Не означает полного отключения фильтрации; проверьте необходимость и SIDHistory.")
-    if (forest or trust_kind == "внешнее") and selective is False:
-        add("trust_selective_auth", "medium", "Не задан флаг selective authentication", "CROSS_ORGANIZATION=0. Проверьте допустимость широкой области аутентификации; доступ к ресурсам по одному флагу не определяется.")
-    if enc is not None and enc & 0x7 and not enc & 0x18:
-        add("trust_rc4", "high", "В атрибуте шифрования нет AES, задан DES/RC4", "msDS-SupportedEncryptionTypes содержит DES/RC4 без AES128/AES256. Это конфигурация TDO, а не наблюдение согласованного алгоритма.")
-    if kind == 3 and flags is not None and flags & 0x80:
-        add("trust_mit_rc4", "medium", "Для MIT-доверия задан USES_RC4_ENCRYPTION", "Флаг trustAttributes 0x80 применим к MIT-доверию; он не доказывает RC4-only для доверий AD.")
-    if flags is not None and flags & 0x800:
-        add("trust_tgt", "high", "Явно разрешено межорганизационное делегирование TGT", "CROSS_ORGANIZATION_ENABLE_TGT_DELEGATION=1. Проверьте необходимость; отсутствие DISABLE_TGT_DELEGATION само по себе не является доказательством разрешения.")
-    return {"kind": trust_kind, "trust_attributes": flags, "trust_type": kind, "direction_value": flow,
-            "supported_encryption_types": enc, "sid_filter": True if quarantine else False if sid == "external_no_quarantine" else None,
-            "sid_filter_mode": sid, "selective": selective, "non_transitive_flag": bool(flags & 1) if flags is not None else None,
-            "assessment": issues, "limitations": ["Только метаданные локального TDO; настройки партнёра и effective access не проверены.", "Нет проверки аутентификации, SIDHistory и фактически согласованного шифрования."]}
-
-
 def scan_trusts_ldap(connection: dict[str, Any]) -> dict[str, Any]:
     try:
         conn, base = connect(connection)
@@ -1372,22 +1330,49 @@ def scan_trusts_ldap(connection: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "findings": [], "score": None, "message": f"LDAPS/LDAP не открылся: {exc}"}
     findings: list[dict[str, Any]] = []
     try:
-        trusts = _search(conn, f"CN=System,{base}", "(objectClass=trustedDomain)", ["cn", "trustDirection", "trustAttributes", "trustType", "msDS-SupportedEncryptionTypes", "whenChanged"], 50)
+        trusts = _search(conn, f"CN=System,{base}", "(objectClass=trustedDomain)", ["cn", "trustDirection", "trustAttributes", "whenChanged"], 50)
         directions = {"1": "входящее", "2": "исходящее", "3": "двустороннее"}
         for entry in trusts:
             name = str(_first(entry, "cn") or "")
-            assessment = _trust_assessment(_first(entry, "trustAttributes"), _first(entry, "trustType"), _first(entry, "trustDirection"), _first(entry, "msDS-SupportedEncryptionTypes"))
+            try:
+                flags = int(_first(entry, "trustAttributes") or 0)
+            except (TypeError, ValueError):
+                flags = 0
+            kind = "Forest" if flags & 8 else "External"
+            sid_on = bool(flags & 4)
             direction = directions.get(str(_first(entry, "trustDirection") or ""), "неизвестно")
-            issues = assessment["assessment"]
-            for issue in issues:
-                findings.append({"hostname": name, "category": "Доверительные отношения",
-                    "title": issue["title"] + ": " + name, "severity": issue["severity"],
-                    "detail": issue["detail"] + f" Направление: {direction}. trustAttributes={assessment['trust_attributes']}; trustType={assessment['trust_type']}; encryptionTypes={assessment['supported_encryption_types']}.",
-                    "tags": "trust,module:trusts", "vuln_id": issue["code"]})
-            if not issues:
-                findings.append({"hostname": name, "category": "Доверительные отношения", "title": "Метаданные доверия: " + name,
-                    "severity": "info", "detail": assessment["kind"] + ", " + direction + ". Явных отклонений по доступным атрибутам нет; безопасность доверия не подтверждена.",
-                    "tags": "trust,module:trusts", "vuln_id": "trust_metadata"})
+            missing = not sid_on
+            findings.append(
+                {
+                    "hostname": name,
+                    "category": "Доверительные отношения",
+                    "title": f"Фильтрация SID выключена: {name}" if missing else f"Доверие {name}: фильтрация SID включена",
+                    "severity": "critical" if missing else "info",
+                    "detail": f"{kind}, направление {direction}.",
+                    "tags": "trust,sid-filter,module:trusts",
+                    "vuln_id": "trust_sid_filter" if missing else "trust_ok",
+                }
+            )
+            if flags & 0x80:
+                findings.append({
+                    "hostname": name,
+                    "category": "Доверительные отношения",
+                    "title": f"Доверие {name} согласовано на RC4",
+                    "severity": "high",
+                    "detail": "В атрибуте доверия включено шифрование RC4. Переведите доверие на AES. Ключ доверия не читается.",
+                    "tags": "trust,sid-filter,module:trusts",
+                    "vuln_id": "trust_rc4",
+                })
+            if (flags & 0x10) and not (flags & 0x200):
+                findings.append({
+                    "hostname": name,
+                    "category": "Доверительные отношения",
+                    "title": f"Доверие {name} разрешает делегирование билета",
+                    "severity": "medium",
+                    "detail": "Межорганизационное доверие без запрета делегирования TGT. Включите запрет, если переход в другой лес не нужен.",
+                    "tags": "trust,sid-filter,module:trusts",
+                    "vuln_id": "trust_tgt",
+                })
             changed = _first(entry, "whenChanged")
             if isinstance(changed, datetime):
                 stamp = changed.replace(tzinfo=None) if changed.tzinfo else changed
@@ -1404,8 +1389,8 @@ def scan_trusts_ldap(connection: dict[str, Any]) -> dict[str, Any]:
                     })
     finally:
         conn.unbind()
-    bad = sum(1 for item in findings if item["vuln_id"] == "trust_sid_filter")
-    return {"ok": True, "findings": findings, "score": None, "message": f"Доверий по LDAP: {len(trusts)}, отметок: {len(findings)}, внешних без карантина SID: {bad}."}
+    bad = sum(1 for item in findings if item["severity"] == "critical")
+    return {"ok": True, "findings": findings, "score": None, "message": f"Доверий по LDAP: {len(findings)}, без фильтрации SID: {bad}."}
 
 
 def directory_picture(connection: dict[str, Any]) -> dict[str, Any]:
@@ -1567,10 +1552,18 @@ def directory_picture(connection: dict[str, Any]) -> dict[str, Any]:
             })
         trusts = []
         directions = {"1": "входящее", "2": "исходящее", "3": "двустороннее"}
-        for entry in _safe_search(conn, f"CN=System,{base}", "(objectClass=trustedDomain)", ["cn", "trustDirection", "trustAttributes", "trustType", "msDS-SupportedEncryptionTypes"], 20):
-            assessment = _trust_assessment(_first(entry, "trustAttributes"), _first(entry, "trustType"), _first(entry, "trustDirection"), _first(entry, "msDS-SupportedEncryptionTypes"))
-            trusts.append({"name": str(_first(entry, "cn") or ""),
-                "direction": directions.get(str(_first(entry, "trustDirection") or ""), "неизвестно"), **assessment})
+        for entry in _safe_search(conn, f"CN=System,{base}", "(objectClass=trustedDomain)", ["cn", "trustDirection", "trustAttributes"], 20):
+            try:
+                flags = int(_first(entry, "trustAttributes") or 0)
+            except (TypeError, ValueError):
+                flags = 0
+            trusts.append({
+                "name": str(_first(entry, "cn") or ""),
+                "direction": directions.get(str(_first(entry, "trustDirection") or ""), "неизвестно"),
+                "kind": "лес" if flags & 8 else "внешнее",
+                "sid_filter": bool(flags & 4),
+                "selective": bool(flags & 16) and not bool(flags & 32),
+            })
         roles = [item for item in (pdc, _role_cn(_owner(conn, f"CN=RID Manager$,CN=System,{base}")), _role_cn(_owner(conn, f"CN=Infrastructure,CN=System,{base}"))) if item]
         return {
             "ok": True,

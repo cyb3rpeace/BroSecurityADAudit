@@ -1,5 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
+import { flushSync } from "react-dom"
+import { bindBloodHoundIdentity, clearBloodHoundIdentity } from "@/lib/bloodhound-session"
 import { ApiError, api } from "@/lib/api"
 import { translate } from "@/lib/i18n"
 import type { ScanProgressData } from "@/components/scan-progress"
@@ -45,7 +47,7 @@ type Ctx = {
   confirmTotp: (code: string) => Promise<void>
   logout: () => Promise<void>
   refreshMe: () => Promise<void>
-  setView: (view: View) => void
+  setView: (view: View, hash?: string) => void
   setLang: (lang: Lang) => void
   setTheme: (theme: Theme) => void
   patchFilters: (patch: Partial<Filters>) => void
@@ -79,7 +81,9 @@ const emptyFilters: Filters = { q: "", sev: "", status: "", category: "", source
 const VIEWS: readonly View[] = ["overview", "incidents", "accounts", "paths", "devices", "reports", "docs", "scan", "notices", "settings", "assistant", "notes", "catalog", "profile", "security", "hunting", "hunting-investigations", "hunting-analytics", "hunting-collection"]
 
 function viewFromLocation(): View {
-  const raw = (window.history.state?.view || window.location.hash.replace("#", "")) as string
+  const hash = window.location.hash.replace("#", "")
+  if (hash.startsWith("docs-")) return "docs"
+  const raw = (hash || window.history.state?.view) as string
   return (VIEWS as readonly string[]).includes(raw) ? (raw as View) : "overview"
 }
 
@@ -99,11 +103,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [view, setViewState] = useState<View>(viewFromLocation)
   const viewRef = useRef(view)
   viewRef.current = view
-  const setView = useCallback((next: View) => {
-    if (viewRef.current === next) return
+  const setView = useCallback((next: View, hash?: string) => {
+    const url = window.location.pathname + window.location.search + "#" + (hash || next)
+    if (viewRef.current === next) {
+      if (hash) window.history.pushState({ view: next }, "", url)
+      return
+    }
     viewRef.current = next
     setViewState(next)
-    const url = window.location.pathname + window.location.search + "#" + next
     window.history.pushState({ view: next }, "", url)
   }, [])
   const [lang, setLangState] = useState<Lang>((localStorage.getItem("brosec-lang") as Lang) || "ru")
@@ -153,7 +160,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     window.addEventListener("popstate", onPop)
     const start = viewFromLocation()
-    window.history.replaceState({ view: start }, "", window.location.pathname + window.location.search + "#" + start)
+    const hash = start === "docs" && window.location.hash.startsWith("#docs-") ? window.location.hash : "#" + start
+    window.history.replaceState({ view: start }, "", window.location.pathname + window.location.search + hash)
     return () => window.removeEventListener("popstate", onPop)
   }, [])
 
@@ -171,6 +179,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           window.setTimeout(() => void tick(), 2000)
         } else if (watchedId.current === id) {
           watchedId.current = 0
+          setLiveStatus(scan.status || "")
+          if (scan.status === "success" || scan.status === "partial") setLive(null)
         }
       } catch {
         if (watchToken.current === token) setLiveStatus("")
@@ -207,28 +217,64 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setInventory([])
       return
     }
-    const id = preferred || user.company_id || rows[0].id
-    const chosen = rows.some((row) => row.id === id) ? id : rows[0].id
+    const requested = preferred || user.company_id || rows[0].id
+    const requestedId = rows.some((row) => row.id === requested) ? requested : rows[0].id
+    let chosen = requestedId
+    try {
+      const snapshots = await Promise.all(rows.map(async (row) => {
+        const response = await api<Array<{ id: number }>>(`/api/attack-paths/snapshots?company_id=${row.id}`)
+        return { id: row.id, latest: response[0]?.id || 0 }
+      }))
+      const requestedSnapshot = snapshots.find((item) => item.id === requestedId)?.latest || 0
+      if (!requestedSnapshot) {
+        const owner = snapshots.filter((item) => item.latest > 0).sort((a, b) => b.latest - a.latest)[0]
+        if (owner) chosen = owner.id
+      }
+    } catch {
+      // Company selection must remain available even when attack-paths is unavailable.
+    }
     if (activeCompany.current !== chosen) clearTenant()
     activeCompany.current = chosen
     setCompanyId(chosen)
     await loadDashboard(chosen)
   }, [clearTenant, loadDashboard])
 
-  const boot = useCallback(async () => {
-    const user = await api<Me>("/api/me")
+  const authEpoch = useRef(0)
+  const authenticatedUsername = useRef<string | null>(null)
+  const acceptMe = useCallback((user: Me) => {
+    if (authenticatedUsername.current !== null && authenticatedUsername.current !== user.username) {
+      // Destroy the previous native store before deleting its persisted token.
+      flushSync(() => setMe(null))
+    }
+    try {
+      bindBloodHoundIdentity(user.username)
+    } catch (error) {
+      authenticatedUsername.current = null
+      setMe(null)
+      throw error // Fail closed: never mount Paths if isolation cannot be established.
+    }
+    authenticatedUsername.current = user.username
     setMe(user)
+  }, [])
+
+  const boot = useCallback(async () => {
+    const epoch = authEpoch.current
+    const user = await api<Me>("/api/me")
+    if (epoch !== authEpoch.current) return
+    acceptMe(user)
     await loadCompanies(user)
-  }, [loadCompanies])
+  }, [acceptMe, loadCompanies])
 
   useEffect(() => {
     applyTheme(theme)
   }, [theme])
 
   useEffect(() => {
+    const epoch = authEpoch.current
     api<Me>("/api/me")
       .then((user) => {
-        setMe(user)
+        if (epoch !== authEpoch.current) return
+        acceptMe(user)
         return loadCompanies(user)
       })
       .catch((error: unknown) => {
@@ -238,7 +284,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setMe(null)
       })
       .finally(() => setLoading(false))
-  }, [loadCompanies])
+  }, [acceptMe, loadCompanies])
 
   const login = useCallback(async (username: string, password: string) => {
     const data = await api<{ need_totp?: boolean }>("/api/login", {
@@ -271,12 +317,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [boot])
 
   const refreshMe = useCallback(async () => {
+    const epoch = authEpoch.current
     const user = await api<Me>("/api/me")
-    setMe(user)
-  }, [])
+    if (epoch !== authEpoch.current) return
+    acceptMe(user)
+  }, [acceptMe])
 
   const logout = useCallback(async () => {
-    await api("/api/logout", { method: "POST" })
+    ++authEpoch.current
+    authenticatedUsername.current = null
+    // Destroy the native store before its throttled writer can restore a token.
+    flushSync(() => setMe(null))
+    const clearNativeSession = () => {
+      try {
+        clearBloodHoundIdentity()
+      } catch {
+        toast.error("Не удалось очистить состояние BloodHound. Закройте окна интеграции и очистите её данные перед сменой пользователя.")
+      }
+    }
+    clearNativeSession()
+    try {
+      await api("/api/logout", { method: "POST" })
+    } finally {
+      clearNativeSession()
+    }
     ++switchRequest.current
     activeCompany.current = null
     clearTenant()

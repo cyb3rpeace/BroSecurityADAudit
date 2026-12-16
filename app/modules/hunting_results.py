@@ -118,111 +118,23 @@ def retention_candidates(base: Path, company_id: int, retention_days: int = DEFA
 
 
 def purge_retention_candidates(base: Path, company_id: int, retention_days: int = DEFAULT_RETENTION_DAYS, dry_run: bool = True):
-    """Safely purge expired tenant results through the transactional delete path."""
+    """Delete only tenant-owned old archives and rows; default is dry-run."""
     candidates = retention_candidates(base, company_id, retention_days)
-    protected = [item['id'] for item in candidates if item.get('protected')]
-    deletable = [item['id'] for item in candidates if not item.get('protected')]
+    deletable = [item for item in candidates if not item.get('protected')]
     if dry_run or not candidates:
-        return {'dry_run': True, 'deleted': [], 'skipped_protected': protected, 'candidates': candidates}
-
+        return {'dry_run': True, 'deleted': [], 'skipped_protected': [item['id'] for item in candidates if item.get('protected')], 'candidates': candidates}
+    directory = tenant_dir(base, company_id)
     deleted = []
-    for identifier in deletable:
-        try:
-            delete_result(base, company_id, identifier)
-        except KeyError:
-            # Concurrent removal is safe and idempotent for a retention sweep.
-            continue
-        except ResultInUseError:
-            # A job may have started since the candidate scan; never remove its evidence.
-            protected.append(identifier)
-            continue
-        deleted.append(identifier)
-    return {'dry_run': False, 'deleted': deleted, 'skipped_protected': protected, 'candidates': candidates}
-
-
-
-class ResultInUseError(ValueError):
-    """Evidence is still referenced by an active analysis/collection job."""
-
-
-def delete_result(base: Path, company_id: int, identifier: str):
-    """Remove one owned import, evidence, exports, reviews and pipeline caches.
-
-    Attached SQLite databases share one write transaction, so a worker cannot
-    claim/retry an existing job between the active-job check and deletion.
-    Campaign tasks remain as operational history, but lose the deleted link.
-    Files are staged by rename and restored if the database transaction fails.
-    """
-    import re
-    if type(company_id) is not int or company_id <= 0:
-        raise ValueError('Invalid company')
-    # A malformed/missing/foreign identifier has the same not-found behavior.
-    if not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-f]{32}', identifier):
-        raise KeyError('Result not found')
-    base = Path(base).resolve()
-    # Check ownership before inspecting any related storage paths. Recheck under
-    # the write lock below to cover concurrent deletion.
-    if get_result(base, company_id, identifier) is None:
-        raise KeyError('Result not found')
-
-    def safe_path(relative):
-        path = base / relative
-        current = base
-        for part in relative.parts:
-            current = current / part
-            if current.is_symlink():
-                raise ValueError('Unsafe result storage path')
-        if path.exists() and not path.is_file():
-            raise ValueError('Unsafe result storage path')
-        return path
-
-    staged = []
-    committed = False
-    try:
-        with connection(base) as db:
-            attached = set()
-            for alias, filename in [('pipeline', 'pipeline.sqlite'), ('campaigns', 'campaigns.sqlite'), ('reviews', 'finding_reviews.sqlite')]:
-                path = safe_path(Path(filename))
-                if path.exists():
-                    db.execute(f'ATTACH DATABASE ? AS {alias}', (str(path),))
-                    attached.add(alias)
-            db.execute('BEGIN IMMEDIATE')
-            if db.execute('SELECT 1 FROM imports WHERE company_id=? AND id=?', (company_id, identifier)).fetchone() is None:
-                raise KeyError('Result not found')
-            args = (company_id, identifier)
-            if 'pipeline' in attached:
-                active = db.execute("SELECT 1 FROM pipeline.jobs WHERE company_id=? AND result_id=? AND status NOT IN ('completed','failed') LIMIT 1", args).fetchone()
-                if active:
-                    raise ResultInUseError('Result has an active pipeline job')
-            if 'campaigns' in attached:
-                active = db.execute("SELECT 1 FROM campaigns.tasks WHERE company_id=? AND result_id=? AND status NOT IN ('succeeded','analyzed','failed','expired','cancelled') LIMIT 1", args).fetchone()
-                if active:
-                    raise ResultInUseError('Result has an active collection task')
-            paths = [safe_path(Path('archives') / str(company_id) / (identifier + '.zip'))]
-            paths += [safe_path(Path('exports') / str(company_id) / (identifier + '-forensic.' + extension)) for extension in ('pdf', 'xlsx')]
-            # Validate every path before moving anything; never follow symlinks.
-            for path in paths:
-                if path.exists():
-                    temporary = path.with_name('.delete-' + uuid.uuid4().hex)
-                    path.rename(temporary)
-                    staged.append((path, temporary))
-            if 'reviews' in attached:
-                db.execute('DELETE FROM reviews.reviews WHERE company_id=? AND result_id=?', args)
-            if 'pipeline' in attached:
-                db.execute('DELETE FROM pipeline.events WHERE company_id=? AND job_id IN (SELECT id FROM pipeline.jobs WHERE company_id=? AND result_id=?)', (company_id, *args))
-                db.execute('DELETE FROM pipeline.jobs WHERE company_id=? AND result_id=?', args)
-            if 'campaigns' in attached:
-                db.execute('UPDATE campaigns.tasks SET result_id=NULL WHERE company_id=? AND result_id=?', args)
-            db.execute('DELETE FROM imports WHERE company_id=? AND id=?', args)
-            db.commit()
-            committed = True
-    finally:
-        for original, temporary in reversed(staged):
-            if committed:
-                temporary.unlink(missing_ok=True)
-            else:
-                temporary.rename(original)
-    return {'deleted': True, 'id': identifier}
+    with connection(base) as db:
+        db.execute('BEGIN IMMEDIATE')
+        for item in deletable:
+            path = directory / (item['id'] + '.zip')
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError('Недопустимый путь архива')
+            path.unlink(missing_ok=True)
+            db.execute('DELETE FROM imports WHERE company_id=? AND id=?', (company_id, item['id']))
+            deleted.append(item['id'])
+    return {'dry_run': False, 'deleted': deleted, 'skipped_protected': [item['id'] for item in candidates if item.get('protected')], 'candidates': candidates}
 
 
 def history(base, company_id, offset=0, limit=20):
@@ -336,16 +248,41 @@ def analyze_result(base, key_root, company_id, identifier):
         raise ValueError('Контрольная сумма сохранённого архива не совпадает')
     review = BaselineReview()
     summary = summarize_container(data, key_root, company_id, row_callback=review.consume)
-    result = review.result(summary['sources'])
-    result['collection_provenance'] = summary.get('collection_provenance', {'status': 'legacy_or_missing', 'claims_verified': False, 'claims_trusted': False})
-    result['collection_quality_warnings'] = list(dict.fromkeys(summary.get('collection_quality_warnings', []) + result.get('source_quality_warnings', [])))
-    result['limitations'] += result['collection_quality_warnings'] + [
-        'Endpoint collection status is untrusted; output presence/counts do not verify plugin success or completeness',
-        'Missing terminal telemetry, cancellation and plugin errors without reliable error signals remain unknown',
-    ]
-    decisions = {item['finding_key']: item for item in finding_reviews(base, company_id, identifier)}
-    result['findings'] = [{**finding, 'review': decisions.get(finding_key(finding))} for finding in result['findings']]
-    return {**result, 'import_id': item['id'], 'sha256': item['sha256']}
+    return {**review.result(summary['sources']), 'import_id': item['id'], 'sha256': item['sha256']}
+
+
+def read_selected(base, key_root, company_id, identifier, selections):
+    """Return specific evidence rows with one archive scan."""
+    if len(selections) > 200:
+        raise ValueError('Слишком много строк evidence')
+    wanted = {}
+    for source, offset in selections:
+        if not isinstance(source, str) or not isinstance(offset, int) or offset < 0:
+            raise ValueError('Некорректная строка evidence')
+        wanted.setdefault(source, set()).add(offset)
+    item = get_result(base, company_id, identifier)
+    if item is None:
+        raise KeyError('Результат не найден')
+    if not wanted:
+        return {}
+    sources = {entry['source'] for entry in item['summary']['sources']}
+    if any(source not in sources for source in wanted):
+        raise ValueError('Источник не найден')
+    path = tenant_dir(base, company_id) / (item['id'] + '.zip')
+    if path.is_symlink():
+        raise ValueError('Недопустимый путь архива')
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != item['sha256']:
+        raise ValueError('Контрольная сумма сохранённого архива не совпадает')
+    found = {}
+
+    def capture(name, index, row):
+        offsets = wanted.get(name)
+        if offsets is not None and index in offsets:
+            found[(name, index)] = row
+
+    summarize_container(data, key_root, company_id, row_callback=capture)
+    return found
 
 
 def read_page(base, key_root, company_id, identifier, source, offset=0, limit=25):

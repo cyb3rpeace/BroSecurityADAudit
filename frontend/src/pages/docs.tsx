@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState } from "react"
-import { BookOpen, ChevronRight, FileText, Search } from "lucide-react"
+import { Copy, Search } from "lucide-react"
+import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { PageHead } from "@/components/bits"
 import type { WikiItem } from "@/lib/types"
 import { KNOWLEDGE } from "@/lib/knowledge"
 import { HANDBOOK } from "@/lib/handbook"
+import { GUIDE, type GuideArticle, type GuideBlock } from "@/lib/handbook-guide"
 import { technicalOf } from "@/lib/check-depth"
 import { useApp } from "@/app-state"
 
@@ -27,32 +30,6 @@ declare global {
   }
 }
 
-const DOCS = {
-  ru: [
-    ["start", "С чего начать", "Каталог читает Linux по LDAP или LDAPS. Настрой LDAP/LDAPS и приступай к сканированию!"],
-    ["ldap", "Каталог: LDAPS 636 и простой LDAP 389", "В настройках укажите DNS-имя контроллера и служебную учетную запись этого же домена. Формат DOMAIN\\user или user@domain. Права администратора домена не нужны, достаточно чтения. LDAPS 636 — если на контроллере есть сертификат. LDAP 389 — обычный канал без шифрования, только внутри доверенной сети. Гигиена, доверия и типы шифрования Kerberos идут этим каналом."],
-    ["areas", "Области аудита", "Учетные записи: пароли, блокировка, служебные записи, точечные политики. Устройства: устаревшие ОС, пароль компьютера, покрытие LAPS без чтения пароля, пустые подразделения. Пути: делегирование, SPN, шаблоны сертификатов, только признаки. Группы: пустые, слишком большие и слишком глубоко вложенные, без списка участников. DNS: свойства зоны без содержимого. Контроллеры: процессор, память, диск и счётчики входов за сутки без текста чужих сессий."],
-    ["link", "Как связать программу с сервером", "Каталог читается по LDAP или LDAPS. Реестр, время, SYSVOL и установленные программы сервер читает по WinRM. Значение cpassword не расшифровывается."],
-    ["mail", "Почта и автоматические уведомления", "SMTP настраивает суперадминистратор. Диагностику выполняйте по этапам: DNS, TCP, TLS, аутентификация, разрешение отправителя и адрес получателя. Не отключайте проверку сертификатов ради подключения. Успех соединения ещё не подтверждает доставку: проверяйте ответ SMTP, очередь и фактическое получение. Пароль не должен возвращаться в браузер или попадать в журнал."],
-    ["hunting-navigation", "Threat Hunting: четыре рабочих раздела", "Штаб безопасности показывает оперативный срез архивов и приоритеты. Анализ и расследования содержит поиск, фильтры, исходные строки и решения аналитика. Аналитика и отчёты показывает распределение приоритетов и объём данных. Сбор и импорт содержит сборщики, планы массового сбора, загрузку и историю. Основные разделы имеют собственный URL; расследование не скрывает меню."],
-    ["hunting-workflow", "Порядок расследования и доказательства", "Выберите компанию, создайте профиль, выполните согласованный сбор на одном хосте, проверьте результат и только затем масштабируйте. После импорта откройте хост, проверьте источник и номер строки каждой находки, сопоставьте процессы, соединения и персистентность. Статусы подтверждено, легитимно и недостаточно данных — решения аналитика, а риск-балл лишь приоритет проверки. Отсутствие находок не доказывает безопасность."],
-    ["hunting-coverage", "Сборщики: возможности и ограничения", "Нормализованный снимок процессов и сети не заменяет историю событий. Полная эквивалентность KAPE и easy_triage не заявляется: требуются проверенные EVTX, реестр, файловая история и Linux-журналы, cron/systemd и другие источники. Пункты candidate не включаются в сборщик. RAM, NTDS, секреты, почта и пользовательское содержимое не должны попадать в массовый профиль по умолчанию. Применяйте лимиты времени, объёма и окна событий."],
-    ["hunting-source-audit", "Threat Hunting: аудит покрытия источников", "Проверенная матрица профилей, запросов, прав, тестов и ограничений на ревизии 083a1da. В пакетах: Host, Processes, Network; Windows Services/Tasks/Startup; Linux systemd service/timer, cron и SUID/SGID по фиксированным путям. Linux acceptance проверен только в disposable container. Windows EVTX, WMI, Run/RunOnce и accounts остаются кандидатами, не включаются в пакет; synthetic tests не доказывают выполнение на Windows. Не собираются sessions, open files, kernel modules/drivers, BPF, deleted-open executables, Linux journals/auth/SSH logs, Windows Prefetch/Amcache/USN/MFT/VSS, RAM или образы дисков. Volatile-first orchestration, измерение времени/байтов/ошибок для каждого источника, resume, защищённый журнал custody и Sigma Detection-as-Code не обнаружены. Подробная матрица: https://github.com/cyb3rpeace/BroSecurityADAudit/blob/main/docs/THREAT_HUNTING_COVERAGE.md. Отсутствие события в данных не доказывает, что события не было."],
-    ["hunting-ai", "ИИ: контекст, выводы и ограничения", "ИИ получает только контекст, подготовленный сервером для выбранной компании и архива. Это не означает анализ всех событий или всех соседних хостов. Требуйте разделения наблюдений и гипотез, цитат source и row_number, таймлайна с часовым поясом, альтернативных объяснений и списка недостающих данных. Не выполняйте команды из ответа автоматически. Внешняя модель может получать чувствительные данные: перед подключением согласуйте передачу и политику хранения."],
-    ["hunting-fleet", "Массовый сбор: GPO и Ansible", "План массового сбора помогает организовать задания, но не означает автоматический удалённый запуск. Полные инструкции находятся в Сбор и импорт → Инструкции GPO / Ansible. Для Windows используйте согласованный startup script под SYSTEM, проверку SHA-256 и отдельную SMB-папку с минимальными правами. Для Linux используйте SSH-ключи, ограниченный inventory и поэтапный запуск. Сначала проверьте один хост и малую группу."],
-    ["hunting-chain", "Цепочка событий: как читать граф", "В расследовании откройте цепочку событий. Узлы показывают процессы, сетевые endpoints и механизмы автозапуска из доступных артефактов. Стрелки отражают parent/child, сетевую ассоциацию или совпадение команды запуска. Выберите узел для просмотра исходных строк, используйте поиск и масштаб. Ограниченный срез не является полной цепочкой атаки; сетевой endpoint не идентифицирует автоматически участвующий хост. Для доказательства перемещения между хостами нужны сопоставимые журналы обеих сторон и проверенные времена."],
-    ["hunting-ai-export", "Заключение ИИ: Markdown и PDF", "После успешного AI-анализа доступны выгрузки MD и PDF. Отчёт должен сохранять исходный текст заключения, область анализа, SHA-256 архива, правила, таймлайн и ограничения. Перед передачей подтвердите выводы по исходным источникам. Пометка UNREVIEWED означает, что это непроверенный текст ИИ, а не подписанное экспертное заключение. Отчёт одного архива нельзя выдавать за анализ всех хостов; общий отчёт требует явно выбранных и проверенных источников каждого хоста."],
-    ["hunting-integrity", "Архивы, целостность и удаление", "Сохраняйте исходный архив и SHA-256 по политике дела. Не считайте ZIP-пароль полноценной моделью контроля доступа. Импорт имеет лимиты размера и хранения; большие наборы KAPE не следует считать совместимыми без отдельной проверки формата. Удаление истории может удалить исходный архив, отчёты и связанные решения; перед подтверждением проверьте требования хранения доказательств. Активная обработка может блокировать удаление."],
-    ["platform-architecture", "Техническое устройство платформы", "Веб-интерфейс React/TypeScript собирается Vite в контейнере Node. API работает в FastAPI; основной контейнер ad-security-core, фоновая hunting-обработка выполняется отдельным pipeline worker. Для эксплуатации проверяйте readiness, права на data/reports, состояние worker и резервные копии SQLite и доказательств. Изменения в образе не заменяют резервное копирование постоянных данных."],
-    ["platform-release", "Проверка перед релизом", "Релиз требует успешных тестов и сборки, проверки tenant-изоляции, авторизации, загрузки и удаления, восстановления резервной копии, работы фоновых заданий и доставки уведомлений. Отдельно проверяйте Windows/Linux сбор на тестовых хостах и ложные срабатывания. Не заявляйте коммерческий уровень или полный анализ флота без нагрузочных испытаний, проверки масштаба, телеметрии и документированных ограничений."],
-  ],
-  en: [
-    ["start", "Start here", "The directory is read from Linux over LDAP or LDAPS. Set LDAP or LDAPS and start the scan."],
-    ["ldap", "LDAP 389 and LDAPS 636", "A domain read account is enough. Use DOMAIN\\user or user@domain. Pick LDAPS 636 when the controller has a certificate. Pick plain LDAP 389 only on a trusted network."],
-    ["areas", "Audit areas", "Accounts, devices, delegation, groups, and DNS zone names. Group member lists and binary DNS records stay out of the report. Full GPO diffs, live logon events, and hardware inventory are not part of the product."],
-  ],
-} as const
-
 const SEV: Record<string, string> = {
   critical: "Критический",
   high: "Высокий",
@@ -69,75 +46,147 @@ function sevClass(sev: string) {
   return "bg-muted text-muted-foreground"
 }
 
-const DOC_SECTIONS = [
-  { id: "all", label: "Все материалы" },
-  { id: "hunting", label: "Threat Hunting" },
-  { id: "operations", label: "Эксплуатация" },
-  { id: "platform", label: "Проверки платформы" },
-] as const
+function articleText(article: GuideArticle) {
+  return [article.title, article.summary, ...article.blocks.flatMap((block) => {
+    if (block.kind === "p" || block.kind === "note" || block.kind === "code") return [block.text]
+    if (block.kind === "queries") return block.items.flatMap((item) => [item.name, item.why])
+    return block.items
+  })].join(" ")
+}
 
 export function Docs() {
   const { t, lang, setView } = useApp()
+  const guide = GUIDE[lang]
   const [items, setItems] = useState<WikiItem[]>([])
   const [query, setQuery] = useState("")
-  const [group, setGroup] = useState<string>("all")
-  const [selected, setSelected] = useState<string>("hunting-navigation")
+  const [group, setGroup] = useState("all")
+  const [article, setArticle] = useState(() => window.location.hash.startsWith("#docs-") ? window.location.hash.slice(6) : "start")
   const [card, setCard] = useState<WikiItem | null>(null)
   const [copied, setCopied] = useState("")
 
-  useEffect(() => { void loadWiki().then(setItems) }, [])
+  useEffect(() => {
+    void loadWiki().then(setItems)
+  }, [])
 
-  const wiki = useMemo(() => {
-    const base = items.filter(item => item.g !== "pingcastle" && item.g !== "graph")
-    const ids = new Set(base.map(item => item.id))
-    const extra: WikiItem[] = [...KNOWLEDGE, ...HANDBOOK].filter(item => !ids.has(item.id)).map(item => ({
-      id: item.id, title: item.title, text: item.what, g: "platform", what: item.what,
-      impact: item.impact, fix: item.defense.join(" "), sev: item.severity,
-    }))
-    return [...base, ...extra]
-  }, [items])
-
-  const articles = useMemo(() => DOCS[lang].map(([id, title, text]) => ({
-    id, title, text, g: id.startsWith("hunting-") ? "hunting" : "operations",
-  })), [lang])
-  const allMaterials = useMemo<Array<{ id: string; title: string; text: string; g: string; kind: "guide" | "check"; family?: string; what?: string; impact?: string; fix?: string; sev?: string }>>(() => [
-    ...articles.map(item => ({ ...item, kind: "guide" as const })),
-    ...wiki.filter((item): item is WikiItem & { id: string } => typeof item.id === "string").map(item => ({ ...item, kind: "check" as const })),
-  ], [articles, wiki])
   const filtered = useMemo(() => {
-    const q = query.trim().toLocaleLowerCase(lang === "ru" ? "ru" : "en")
-    return allMaterials.filter(item =>
-      (group === "all" || item.g === group) &&
-      (!q || [item.id, item.title, item.text, item.family, item.what, item.impact, item.fix].filter(Boolean).join(" ").toLocaleLowerCase().includes(q))
-    )
-  }, [allMaterials, group, lang, query])
-  const current = filtered.find(item => item.id === selected) || filtered[0]
-  const checks = current?.kind === "check" ? wiki.find(item => item.id === current.id) : undefined
+    const wiki = items.filter((item) => item.g !== "pingcastle" && item.g !== "graph")
+    const ids = new Set(wiki.map((item) => item.id))
+    const articles = [...KNOWLEDGE, ...HANDBOOK]
+    const extra: WikiItem[] = articles.filter((item) => !ids.has(item.id)).map((item) => ({
+      id: item.id,
+      title: item.title,
+      text: item.what,
+      g: "platform",
+      what: item.what,
+      impact: item.impact,
+      fix: item.defense.join(" "),
+      sev: item.severity,
+    }))
+    return [...wiki, ...extra].filter((item) => group === "all" || item.g === group)
+  }, [group, items])
 
-  return <div className="docs-page space-y-5">
-    <PageHead title={t("nav.docs")} sub="Техническая документация, эксплуатационные процедуры и каталог проверок" />
-    <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-4">
-      <div className="flex items-center gap-2 text-sm text-muted-foreground"><BookOpen className="size-4" aria-hidden="true" /><span>Документация платформы</span><ChevronRight className="size-4" aria-hidden="true" /><span className="text-foreground">Справочник</span></div>
-      <Button variant="outline" onClick={() => setView("notes")}>Примечания к обновлению</Button>
-    </div>
-    <div className="grid gap-5 lg:grid-cols-[230px_minmax(0,1fr)] xl:grid-cols-[250px_minmax(0,1fr)_280px]">
-      <aside className="docs-sidebar space-y-4 lg:sticky lg:top-4 lg:max-h-[calc(100svh-2rem)] lg:overflow-auto">
-        <label className="relative block"><Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" /><Input className="pl-9" aria-label="Поиск документации" value={query} placeholder="Поиск по документации" onChange={event => setQuery(event.target.value)} /></label>
-        <nav aria-label="Разделы документации" className="grid gap-1 sm:grid-cols-2 lg:grid-cols-1">
-          {DOC_SECTIONS.map(section => <button key={section.id} type="button" onClick={() => { setGroup(section.id); setSelected(filtered.find(item => section.id === "all" || item.g === section.id)?.id || "") }} aria-current={group === section.id ? "page" : undefined} className={`min-h-10 rounded-md px-3 py-2 text-left text-sm ${group === section.id ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted hover:text-foreground"}`}>{section.label}</button>)}
+  const q = query.trim().toLowerCase()
+  const docs = guide.articles.filter((item) => !q || articleText(item).toLowerCase().includes(q))
+  const selected = docs.find((item) => item.id === article) || docs[0]
+
+  function openArticle(id: string) {
+    setArticle(id)
+    window.history.replaceState({ view: "docs" }, "", `#docs-${id}`)
+  }
+
+  return (
+    <div>
+      <PageHead title={t("nav.docs")} sub={t("docs.lead")} />
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <p className="max-w-3xl text-sm text-muted-foreground">Инструкция по разделам BroSec. Для путей атак откройте группу «Пути атак»: там порядок сбора SharpHound, загрузка ZIP и имена готовых запросов BloodHound.</p>
+        <Button variant="secondary" onClick={() => setView("notes")}>Примечания к обновлению</Button>
+      </div>
+      <div className="mb-8 grid items-start gap-6 lg:grid-cols-[280px_minmax(0,1fr)]">
+        <nav aria-label="Разделы документации" className="space-y-3 rounded-xl border bg-card p-3 lg:sticky lg:top-4 lg:max-h-[75vh] lg:overflow-y-auto">
+          <div className="relative">
+            <Search className="text-muted-foreground pointer-events-none absolute top-2 left-2.5 size-4" />
+            <Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Поиск по справочнику" aria-label="Поиск по справочнику" className="pl-8" />
+          </div>
+          {guide.groups.map((section) => {
+            const rows = docs.filter((item) => item.group === section.id)
+            if (!rows.length) return null
+            return <div key={section.id}>
+              <p className="px-3 py-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{section.title}</p>
+              {rows.map((item) => <button key={item.id} type="button" aria-current={selected?.id === item.id ? "page" : undefined} onClick={() => openArticle(item.id)} className={`w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-muted ${selected?.id === item.id ? "bg-primary/10 font-medium text-primary" : "text-muted-foreground"}`}>{item.title}</button>)}
+            </div>
+          })}
+          {!docs.length && <p className="p-3 text-sm">Разделы не найдены.</p>}
         </nav>
-        <div className="border-t pt-3"><p className="mb-2 px-2 text-xs font-semibold uppercase text-muted-foreground">Материалы · {filtered.length}</p><div className="grid gap-1" role="listbox" aria-label="Материалы документации">{filtered.map(item => <button key={`${item.kind}-${item.id}`} type="button" role="option" aria-selected={current?.id === item.id} onClick={() => setSelected(item.id)} className={`min-h-10 rounded-md px-3 py-2 text-left text-sm ${current?.id === item.id ? "bg-muted font-medium text-foreground" : "text-muted-foreground hover:bg-muted/70 hover:text-foreground"}`}><span className="flex items-start gap-2"><FileText className="mt-0.5 size-4 shrink-0" aria-hidden="true" /><span className="min-w-0 break-words">{item.title}</span></span></button>)}{!filtered.length && <p className="px-3 py-4 text-sm text-muted-foreground">Материалы не найдены.</p>}</div></div>
-      </aside>
-      <main className="min-w-0" aria-live="polite">
-        {current ? <article className="min-w-0 space-y-5">
-          <header className="border-b pb-5"><p className="text-xs font-medium uppercase text-muted-foreground">{current.kind === "guide" ? (current.g === "hunting" ? "Threat Hunting · руководство" : "Эксплуатация · руководство") : "Каталог проверок"}</p><h1 className="mt-2 break-words text-2xl font-semibold">{current.title}</h1><p className="mt-3 max-w-3xl text-sm leading-6 text-muted-foreground">{current.text}</p>{checks?.sev && <span className={`mt-3 inline-flex rounded-sm px-2 py-1 text-xs ${sevClass(checks.sev)}`}>{SEV[checks.sev] || checks.sev}</span>}</header>
-          {current.kind === "guide" ? <div className="grid gap-5 text-sm leading-7"><section><h2 className="mb-2 text-base font-semibold">Процедура и область применения</h2><p className="max-w-4xl whitespace-pre-line text-muted-foreground">{current.text}</p></section>{current.id.startsWith("hunting-") && <div className="rounded-md border-l-2 border-primary bg-muted/40 p-4 text-sm"><strong>Правило работы с evidence</strong><p className="mt-1 text-muted-foreground">Проверяйте исходный архив, источник и номер строки. Различайте факт, гипотезу и пробел; конфигурация и эвристика не подтверждают выполнение или компрометацию.</p></div>}</div> : checks ? <CheckArticle item={checks} copied={copied} onCopy={setCopied} /> : null}
-        </article> : <p className="rounded-md border p-6 text-sm text-muted-foreground">Выберите раздел или уточните поиск.</p>}
-      </main>
-      <aside className="hidden xl:block"><div className="sticky top-4 space-y-3 border-l pl-4 text-sm"><p className="font-semibold">В этом разделе</p><p className="text-muted-foreground">{current?.kind === "guide" ? "Назначение · процедура · ограничения" : "Назначение · техническая детализация · влияние · исправление"}</p>{current?.kind === "check" && <Button className="w-full" variant="outline" onClick={() => setCard(checks || null)}>Открыть карточку проверки</Button>}</div></aside>
+        <div className="min-w-0 rounded-xl border bg-card p-5 sm:p-8">
+          {selected ? <GuideView article={selected} group={guide.groups.find((item) => item.id === selected.group)?.title || ""} docs={docs} onOpen={openArticle} /> : <p className="text-sm text-muted-foreground">По запросу нет разделов. Попробуйте другое ключевое слово.</p>}
+        </div>
+      </div>
+      <h2 className="mb-3 text-xl font-semibold">Каталог проверок и рекомендации</h2>
+      <Tabs value={group} onValueChange={setGroup}>
+        <TabsList>
+          <TabsTrigger value="all">{t("all")}</TabsTrigger>
+          <TabsTrigger value="platform">Наши проверки</TabsTrigger>
+        </TabsList>
+      </Tabs>
+      <div className="mt-4 grid gap-2">
+        {["platform"].filter((key) => group === "all" || group === key).map((key) => (
+          <WikiBlock key={key} title="Проверки платформы" items={filtered.filter((item) => item.g === key)} onOpen={setCard} />
+        ))}
+        {!filtered.length ? <p className="text-muted-foreground text-sm">В справочнике ничего не найдено.</p> : null}
+      </div>
+      <Dialog open={!!card} onOpenChange={(next) => { if (!next) setCard(null) }}>
+        <DialogContent className="max-h-[85vh] overflow-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle className="flex flex-wrap items-center gap-2">
+              {card?.title}
+              {card?.sev ? <span className={"rounded-full px-2 py-0.5 text-xs " + sevClass(card.sev)}>{SEV[card.sev] || card.sev}</span> : null}
+            </DialogTitle>
+            <DialogDescription>{[card?.id, card?.family].filter(Boolean).join(" · ")}</DialogDescription>
+          </DialogHeader>
+          {card ? <CheckArticle item={card} copied={copied} onCopy={setCopied} /> : null}
+        </DialogContent>
+      </Dialog>
     </div>
-    <Dialog open={!!card} onOpenChange={next => { if (!next) setCard(null) }}><DialogContent className="max-h-[85dvh] overflow-auto sm:max-w-2xl"><DialogHeader><DialogTitle>{card?.title}</DialogTitle><DialogDescription>{[card?.id, card?.family].filter(Boolean).join(" · ")}</DialogDescription></DialogHeader>{card && <CheckArticle item={card} copied={copied} onCopy={setCopied} />}</DialogContent></Dialog>
+  )
+}
+
+function GuideView({ article, group, docs, onOpen }: { article: GuideArticle; group: string; docs: GuideArticle[]; onOpen: (id: string) => void }) {
+  const index = docs.findIndex((item) => item.id === article.id)
+  const [copied, setCopied] = useState("")
+  const copy = (id: string, text: string) => {
+    void navigator.clipboard.writeText(text).then(() => {
+      setCopied(id)
+      window.setTimeout(() => setCopied((current) => current === id ? "" : current), 1500)
+    })
+  }
+  return <article id={`docs-${article.id}`} className="space-y-5">
+    <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Справочник / {group}</p>
+    <h2 className="text-2xl font-semibold tracking-tight">{article.title}</h2>
+    <p className="max-w-3xl text-sm leading-7 text-muted-foreground">{article.summary}</p>
+    {article.blocks.map((block, number) => <GuideBlockView key={article.id + number} block={block} copied={copied} onCopy={copy} />)}
+    <div className="flex flex-wrap justify-between gap-2 border-t pt-4">
+      {index > 0 && <Button variant="outline" size="sm" onClick={() => onOpen(docs[index - 1].id)}>Предыдущий раздел</Button>}
+      {index >= 0 && index < docs.length - 1 && <Button variant="outline" size="sm" onClick={() => onOpen(docs[index + 1].id)}>Следующий раздел</Button>}
+    </div>
+  </article>
+}
+
+function GuideBlockView({ block, copied, onCopy }: { block: GuideBlock; copied: string; onCopy: (id: string, text: string) => void }) {
+  if (block.kind === "p") return <p className="max-w-3xl text-sm leading-7">{block.text}</p>
+  if (block.kind === "note") return <aside className="max-w-3xl rounded-lg border border-amber-500/30 bg-amber-500/5 p-4 text-sm leading-6">{block.text}</aside>
+  if (block.kind === "steps") return <ol className="max-w-3xl list-decimal space-y-2 pl-5 text-sm leading-6">{block.items.map((item) => <li key={item}>{item}</li>)}</ol>
+  if (block.kind === "list") return <ul className="max-w-3xl list-disc space-y-2 pl-5 text-sm leading-6">{block.items.map((item) => <li key={item}>{item}</li>)}</ul>
+  if (block.kind === "code") return <div className="max-w-3xl">
+    <div className="mb-1 flex items-center justify-between gap-2"><p className="text-sm font-medium">{block.label}</p><Button variant="outline" size="sm" onClick={() => onCopy(block.text, block.text)}><Copy className="size-3.5" />{copied === block.text ? "Скопировано" : "Скопировать"}</Button></div>
+    <pre className="overflow-x-auto rounded-lg bg-muted p-3 text-xs leading-5"><code>{block.text}</code></pre>
   </div>
+  return <div className="max-w-3xl space-y-2">{block.items.map((item) => <div key={item.name} className="rounded-lg border p-3">
+    <div className="flex flex-wrap items-start justify-between gap-2">
+      <code className="text-sm font-medium">{item.name}</code>
+      <Button variant="outline" size="sm" onClick={() => onCopy(item.name, item.name)}><Copy className="size-3.5" />{copied === item.name ? "Скопировано" : "Скопировать имя"}</Button>
+    </div>
+    <p className="mt-2 text-sm leading-6 text-muted-foreground">{item.why}</p>
+  </div>)}</div>
 }
 
 function CheckArticle({ item, copied, onCopy }: { item: WikiItem; copied: string; onCopy: (id: string) => void }) {
@@ -167,5 +216,34 @@ function CheckArticle({ item, copied, onCopy }: { item: WikiItem; copied: string
         {links.map((link) => <a key={link.href} className="text-primary underline" href={link.href} target="_blank" rel="noreferrer">{link.title}</a>)}
       </section>
     </div>
+  )
+}
+
+function WikiBlock({ title, items, onOpen }: { title: string; items: WikiItem[]; onOpen: (item: WikiItem) => void }) {
+  if (!items.length) return null
+  return (
+    <Accordion type="single" collapsible>
+      <AccordionItem value={title}>
+        <AccordionTrigger>{title} · {items.length}</AccordionTrigger>
+        <AccordionContent>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {items.map((item) => <WikiCard key={(item.id || "") + item.title} item={item} onOpen={onOpen} />)}
+          </div>
+        </AccordionContent>
+      </AccordionItem>
+    </Accordion>
+  )
+}
+
+function WikiCard({ item, onOpen }: { item: WikiItem; onOpen: (item: WikiItem) => void }) {
+  return (
+    <button type="button" className="hover:bg-muted/60 rounded-xl border p-3 text-left" onClick={() => onOpen(item)}>
+      <div className="flex items-center justify-between gap-2">
+        <code className="text-muted-foreground text-xs">{item.id}</code>
+        {item.sev ? <span className={"rounded-full px-2 py-0.5 text-[11px] " + sevClass(item.sev)}>{SEV[item.sev] || item.sev}</span> : null}
+      </div>
+      <div className="font-medium">{item.title}</div>
+      <p className="text-muted-foreground line-clamp-2 text-xs">{item.impact || item.text}</p>
+    </button>
   )
 }

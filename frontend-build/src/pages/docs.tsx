@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
+import { Copy, Search } from "lucide-react"
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -8,6 +9,7 @@ import { PageHead } from "@/components/bits"
 import type { WikiItem } from "@/lib/types"
 import { KNOWLEDGE } from "@/lib/knowledge"
 import { HANDBOOK } from "@/lib/handbook"
+import { GUIDE, type GuideArticle, type GuideBlock } from "@/lib/handbook-guide"
 import { technicalOf } from "@/lib/check-depth"
 import { useApp } from "@/app-state"
 
@@ -28,31 +30,6 @@ declare global {
   }
 }
 
-const DOCS = {
-  ru: [
-    ["start", "С чего начать", "Каталог читает Linux по LDAP или LDAPS. Настрой LDAP/LDAPS и приступай к сканированию!"],
-    ["ldap", "Каталог: LDAPS 636 и простой LDAP 389", "В настройках укажите DNS-имя контроллера и служебную учетную запись этого же домена. Формат DOMAIN\\user или user@domain. Права администратора домена не нужны, достаточно чтения. LDAPS 636 — если на контроллере есть сертификат. LDAP 389 — обычный канал без шифрования, только внутри доверенной сети. Гигиена, доверия и типы шифрования Kerberos идут этим каналом."],
-    ["areas", "Области аудита", "Учетные записи: пароли, блокировка, служебные записи, точечные политики. Устройства: устаревшие ОС, пароль компьютера, покрытие LAPS без чтения пароля, пустые подразделения. Пути: делегирование, SPN, шаблоны сертификатов, только признаки. Группы: пустые, слишком большие и слишком глубоко вложенные, без списка участников. DNS: свойства зоны без содержимого. Контроллеры: процессор, память, диск и счётчики входов за сутки без текста чужих сессий."],
-    ["link", "Как связать программу с сервером", "Каталог читается по LDAP или LDAPS. Реестр, время, SYSVOL и установленные программы сервер читает по WinRM. Значение cpassword не расшифровывается."],
-    ["mail", "Почта и автоматические уведомления", "SMTP настраивает суперадминистратор. Диагностику выполняйте по этапам: DNS, TCP, TLS, аутентификация, разрешение отправителя и адрес получателя. Не отключайте проверку сертификатов ради подключения. Успех соединения ещё не подтверждает доставку: проверяйте ответ SMTP, очередь и фактическое получение. Пароль не должен возвращаться в браузер или попадать в журнал."],
-    ["hunting-navigation", "Threat Hunting: четыре рабочих раздела", "Штаб безопасности показывает оперативный срез архивов и приоритеты. Анализ и расследования содержит поиск, фильтры, исходные строки и решения аналитика. Аналитика и отчёты показывает распределение приоритетов и объём данных. Сбор и импорт содержит сборщики, планы массового сбора, загрузку и историю. Основные разделы имеют собственный URL; расследование не скрывает меню."],
-    ["hunting-workflow", "Порядок расследования и доказательства", "Выберите компанию, создайте профиль, выполните согласованный сбор на одном хосте, проверьте результат и только затем масштабируйте. После импорта откройте хост, проверьте источник и номер строки каждой находки, сопоставьте процессы, соединения и персистентность. Статусы подтверждено, легитимно и недостаточно данных — решения аналитика, а риск-балл лишь приоритет проверки. Отсутствие находок не доказывает безопасность."],
-    ["hunting-coverage", "Сборщики: возможности и ограничения", "Нормализованный снимок процессов и сети не заменяет историю событий. Полная эквивалентность KAPE и easy_triage не заявляется: требуются проверенные EVTX, реестр, файловая история и Linux-журналы, cron/systemd и другие источники. Пункты candidate не включаются в сборщик. RAM, NTDS, секреты, почта и пользовательское содержимое не должны попадать в массовый профиль по умолчанию. Применяйте лимиты времени, объёма и окна событий."],
-    ["hunting-ai", "ИИ: контекст, выводы и ограничения", "ИИ получает только контекст, подготовленный сервером для выбранной компании и архива. Это не означает анализ всех событий или всех соседних хостов. Требуйте разделения наблюдений и гипотез, цитат source и row_number, таймлайна с часовым поясом, альтернативных объяснений и списка недостающих данных. Не выполняйте команды из ответа автоматически. Внешняя модель может получать чувствительные данные: перед подключением согласуйте передачу и политику хранения."],
-    ["hunting-fleet", "Массовый сбор: GPO и Ansible", "План массового сбора помогает организовать задания, но не означает автоматический удалённый запуск. Полные инструкции находятся в Сбор и импорт → Инструкции GPO / Ansible. Для Windows используйте согласованный startup script под SYSTEM, проверку SHA-256 и отдельную SMB-папку с минимальными правами. Для Linux используйте SSH-ключи, ограниченный inventory и поэтапный запуск. Сначала проверьте один хост и малую группу."],
-    ["hunting-chain", "Цепочка событий: как читать граф", "В расследовании откройте цепочку событий. Узлы показывают процессы, сетевые endpoints и механизмы автозапуска из доступных артефактов. Стрелки отражают parent/child, сетевую ассоциацию или совпадение команды запуска. Выберите узел для просмотра исходных строк, используйте поиск и масштаб. Ограниченный срез не является полной цепочкой атаки; сетевой endpoint не идентифицирует автоматически участвующий хост. Для доказательства перемещения между хостами нужны сопоставимые журналы обеих сторон и проверенные времена."],
-    ["hunting-ai-export", "Заключение ИИ: Markdown и PDF", "После успешного AI-анализа доступны выгрузки MD и PDF. Отчёт должен сохранять исходный текст заключения, область анализа, SHA-256 архива, правила, таймлайн и ограничения. Перед передачей подтвердите выводы по исходным источникам. Пометка UNREVIEWED означает, что это непроверенный текст ИИ, а не подписанное экспертное заключение. Отчёт одного архива нельзя выдавать за анализ всех хостов; общий отчёт требует явно выбранных и проверенных источников каждого хоста."],
-    ["hunting-integrity", "Архивы, целостность и удаление", "Сохраняйте исходный архив и SHA-256 по политике дела. Не считайте ZIP-пароль полноценной моделью контроля доступа. Импорт имеет лимиты размера и хранения; большие наборы KAPE не следует считать совместимыми без отдельной проверки формата. Удаление истории может удалить исходный архив, отчёты и связанные решения; перед подтверждением проверьте требования хранения доказательств. Активная обработка может блокировать удаление."],
-    ["platform-architecture", "Техническое устройство платформы", "Веб-интерфейс React/TypeScript собирается Vite в контейнере Node. API работает в FastAPI; основной контейнер ad-security-core, фоновая hunting-обработка выполняется отдельным pipeline worker. Для эксплуатации проверяйте readiness, права на data/reports, состояние worker и резервные копии SQLite и доказательств. Изменения в образе не заменяют резервное копирование постоянных данных."],
-    ["platform-release", "Проверка перед релизом", "Релиз требует успешных тестов и сборки, проверки tenant-изоляции, авторизации, загрузки и удаления, восстановления резервной копии, работы фоновых заданий и доставки уведомлений. Отдельно проверяйте Windows/Linux сбор на тестовых хостах и ложные срабатывания. Не заявляйте коммерческий уровень или полный анализ флота без нагрузочных испытаний, проверки масштаба, телеметрии и документированных ограничений."],
-  ],
-  en: [
-    ["start", "Start here", "The directory is read from Linux over LDAP or LDAPS. Set LDAP or LDAPS and start the scan."],
-    ["ldap", "LDAP 389 and LDAPS 636", "A domain read account is enough. Use DOMAIN\\user or user@domain. Pick LDAPS 636 when the controller has a certificate. Pick plain LDAP 389 only on a trusted network."],
-    ["areas", "Audit areas", "Accounts, devices, delegation, groups, and DNS zone names. Group member lists and binary DNS records stay out of the report. Full GPO diffs, live logon events, and hardware inventory are not part of the product."],
-  ],
-} as const
-
 const SEV: Record<string, string> = {
   critical: "Критический",
   high: "Высокий",
@@ -69,52 +46,21 @@ function sevClass(sev: string) {
   return "bg-muted text-muted-foreground"
 }
 
-
-const THREAT_HUNTING_GUIDE = {
-  analyst: [
-    ["1. Назначение и границы", "Threat Hunting — это расследование импортированного evidence-архива: система строит нормализованный снимок хоста, детерминированные сигналы, связи и цитаты. Отсутствие finding не доказывает отсутствие компрометации. Snapshot процессов/сети не является историей трафика, а ограниченный сбор не заменяет full-disk или memory forensics."],
-    ["2. Рабочий процесс", "Выберите компанию → создайте профиль под ОС → соберите один тестовый хост → проверьте статус и полноту → импортируйте архив → изучите Findings, Evidence и Timeline → подтвердите или отклоните выводы → только затем масштабируйте сбор. Для каждого вывода сохраняйте источник и номер строки."],
-    ["3. Windows: поддержанные источники", "Host, Processes, Network, Services, Tasks и Startup участвуют в сборе и deterministic analysis. Startup включает нормализованные Run/RunOnce и автозагрузку в пределах заявленного покрытия. WMI persistence и Windows event sources показываются как candidate, пока конкретный collector и Windows/VQL acceptance не подтверждены."],
-    ["4. Linux: поддержанные источники", "Host, Processes и Network; LinuxServices для ограниченных systemd service/timer путей; LinuxCrontab для системных и пользовательских cron-файлов; LinuxSUID для метаданных SUID/SGID в заявленных системных каталогах. Это bounded collection: каталоги-ссылки, полный диск и содержимое произвольных файлов не сканируются."],
-    ["5. Как читать finding", "Сначала проверьте Observation и исходные строки, затем parent/child, persistence command, endpoint и время. High-priority сигнал должен иметь достаточную корреляцию; одна эвристика — повод для review, а не verdict. Статусы Confirmed, Legitimate и Insufficient data — решение аналитика, не автоматическая истина."],
-    ["6. Evidence и citations", "Ссылка имеет формат [evidence:source#row_number]. Используйте только пары из evidence catalog конкретного результата. Нельзя ссылаться на выдуманный путь, соседний архив или строку, которой нет в UI. При конфликте AI-ответа с evidence доверяйте исходной строке и запускайте повторную проверку."],
-    ["7. AI-анализ", "AI получает подготовленный контекст выбранного результата. В запросе требуйте разделить факты, гипотезы, timeline, confidence, альтернативные объяснения и недостающие данные. Не выполняйте команды из ответа автоматически. Внешний provider может получать чувствительные данные — учитывайте политику передачи и хранения."],
-    ["8. Граф связей", "Граф показывает только связи, выведенные из доступных строк: parent/child, процесс–endpoint и persistence. Панорамируйте область зажатой левой кнопкой мыши, масштабируйте и открывайте узел для evidence. Граф ограничен budget и не доказывает lateral movement без сопоставимых журналов обеих сторон."],
-    ["9. Экспорт и дело", "Сохраняйте исходный encrypted archive, SHA-256, результат анализа и решения аналитика согласно case-retention policy. Markdown/PDF AI report — рабочий материал, пока не проверен специалистом. Не удаляйте результат, если архив или evidence нужны для расследования."],
-  ],
-  admin: [
-    ["1. Архитектура эксплуатации", "ad-security-core обслуживает FastAPI и UI; ad-security-pipeline-worker выполняет фоновые hunting jobs. Core и worker должны запускаться из одного release image и иметь совместимые каталоги data/reports. Проверяйте HTTPS readiness, worker process, права каталогов и свободное место."],
-    ["2. Профили и лимиты", "Профиль — спецификация, а не готовый произвольный VQL. Источники allowlisted, executable=false, encryption_required=true. Row budget ограничивает normalized output; он не является доказательством успешного обхода или полноты. Для широкого дела делите сбор на несколько профилей и фиксируйте scope."],
-    ["3. Статусы покрытия", "analysis_supported означает, что ingest и deterministic analysis имеют контракт. collection_supported означает проверенный bounded collector без гарантии полноты результата. candidate означает, что источник виден в каталоге, но не может быть представлен как рабочий production collector. unsupported/not verified запрещается включать в боевой профиль."],
-    ["4. Candidate gates Windows", "SecurityEvents, PowerShellEvents, DefenderEvents, RDPEvents, WMIPersistence и RegistryRunKeys требуют отдельного Windows/VQL acceptance с реальными строками, оконными ограничениями, row limits и citation resolution. До такого acceptance упаковка должна оставаться fail-closed; UI обязан показывать candidate и причину."],
-    ["5. Безопасность", "Не добавляйте credentials, private keys, client VQL или executable payloads в профиль. Соблюдайте tenant isolation, authorization и encrypted transport. AI API key хранится только на сервере. Перед внешним AI анализом определите, разрешена ли передача командных строк, usernames, IP и event payloads."],
-    ["6. Контроль релиза", "Перед deploy запускайте hunting test suite, compile/build, encrypted archive ingest, profile builder checks, citation audit и health checks. Core и worker должны иметь один image digest. При rollout сохраняйте rollback container и не удаляйте data/reports/certs volumes. После deploy проверьте UI bundle, HTTPS и worker queue."],
-    ["7. Мониторинг и восстановление", "Контролируйте queue age, failed/stale jobs, storage quota, import limits, worker recovery и ошибки AI provider. Делайте резервные копии SQLite, исходных архивов, reports и конфигурации сертификатов. Восстановление проверяйте на staging; rollback образа не восстанавливает удалённые evidence."],
-    ["8. Что не заявлять", "Не заявляйте эквивалентность KAPE/easy_triage, полную историю событий, memory/disk forensics, domain-wide visibility или отсутствие угроз по пустому результату. Такие возможности должны иметь отдельный validated workflow и явные privacy/retention boundaries."],
-  ],
-} as const
-
-function ThreatHuntingTechnicalGuide() {
-  const [audience, setAudience] = useState<"analyst" | "admin">("analyst")
-  const rows = THREAT_HUNTING_GUIDE[audience]
-  return (
-    <section className="mb-8 rounded-2xl border bg-card/40 p-4">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-        <div><h2 className="text-lg font-semibold">Threat Hunting · техническая документация</h2><p className="text-muted-foreground text-sm">Актуально для release с bounded collectors, deterministic analysis и citation contract.</p></div>
-        <Tabs value={audience} onValueChange={(value) => setAudience(value as "analyst" | "admin")}><TabsList><TabsTrigger value="analyst">Пользователь / аналитик</TabsTrigger><TabsTrigger value="admin">Администратор</TabsTrigger></TabsList></Tabs>
-      </div>
-      <Accordion type="multiple" defaultValue={rows.map((row) => row[0])}>{rows.map(([title, text]) => <AccordionItem key={title} value={title}><AccordionTrigger>{title}</AccordionTrigger><AccordionContent className="whitespace-pre-wrap text-sm leading-6">{text}</AccordionContent></AccordionItem>)}</Accordion>
-      <div className="mt-4 rounded-lg bg-muted/50 p-3 text-xs"><strong>Правило достоверности:</strong> supported источник означает только заявленный контракт сбора/анализа; candidate, unsupported и not verified нельзя выдавать за собранное evidence.</div>
-    </section>
-  )
+function articleText(article: GuideArticle) {
+  return [article.title, article.summary, ...article.blocks.flatMap((block) => {
+    if (block.kind === "p" || block.kind === "note" || block.kind === "code") return [block.text]
+    if (block.kind === "queries") return block.items.flatMap((item) => [item.name, item.why])
+    return block.items
+  })].join(" ")
 }
 
 export function Docs() {
   const { t, lang, setView } = useApp()
+  const guide = GUIDE[lang]
   const [items, setItems] = useState<WikiItem[]>([])
   const [query, setQuery] = useState("")
   const [group, setGroup] = useState("all")
-  const [open, setOpen] = useState<string[]>(["start"])
+  const [article, setArticle] = useState(() => window.location.hash.startsWith("#docs-") ? window.location.hash.slice(6) : "start")
   const [card, setCard] = useState<WikiItem | null>(null)
   const [copied, setCopied] = useState("")
 
@@ -123,7 +69,6 @@ export function Docs() {
   }, [])
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase()
     const wiki = items.filter((item) => item.g !== "pingcastle" && item.g !== "graph")
     const ids = new Set(wiki.map((item) => item.id))
     const articles = [...KNOWLEDGE, ...HANDBOOK]
@@ -137,30 +82,46 @@ export function Docs() {
       fix: item.defense.join(" "),
       sev: item.severity,
     }))
-    return [...wiki, ...extra].filter((item) => (group === "all" || item.g === group) && (!q || [item.id, item.title, item.text, item.family, item.what, item.impact, item.fix].join(" ").toLowerCase().includes(q)))
-  }, [group, items, query])
+    return [...wiki, ...extra].filter((item) => group === "all" || item.g === group)
+  }, [group, items])
 
-  const docs = DOCS[lang].filter(row => !query || row.join(" ").toLowerCase().includes(query.toLowerCase()))
+  const q = query.trim().toLowerCase()
+  const docs = guide.articles.filter((item) => !q || articleText(item).toLowerCase().includes(q))
+  const selected = docs.find((item) => item.id === article) || docs[0]
+
+  function openArticle(id: string) {
+    setArticle(id)
+    window.history.replaceState({ view: "docs" }, "", `#docs-${id}`)
+  }
 
   return (
     <div>
       <PageHead title={t("nav.docs")} sub={t("docs.lead")} />
-      <ThreatHuntingTechnicalGuide />
-      <Button className="mb-4" variant="secondary" onClick={() => setView("notes")}>Примечания к обновлению</Button>
-      <div className="mb-4 flex flex-wrap gap-2">
-        <Button variant="outline" onClick={() => setOpen(docs.map((row) => row[0]))}>Развернуть все</Button>
-        <Button variant="outline" onClick={() => setOpen([])}>Свернуть все</Button>
-        <Input className="max-w-sm" value={query} placeholder="Поиск по справочнику: SMB, LDAP, GPO..." onChange={(event) => setQuery(event.target.value)} />
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <p className="max-w-3xl text-sm text-muted-foreground">Инструкция по разделам BroSec. Для путей атак откройте группу «Пути атак»: там порядок сбора SharpHound, загрузка ZIP и имена готовых запросов BloodHound.</p>
+        <Button variant="secondary" onClick={() => setView("notes")}>Примечания к обновлению</Button>
       </div>
-      <p className="text-muted-foreground mb-4 text-sm">Документация по работе и эксплуатации — в разделах ниже. Поиск также находит проверки платформы: назначение, влияние, исправление и источники.</p>
-      <Accordion type="multiple" value={query ? docs.map(row => row[0]) : open} onValueChange={setOpen} className="mb-6">
-        {docs.map(([id, title, text]) => (
-          <AccordionItem key={id} value={id}>
-            <AccordionTrigger>{title}</AccordionTrigger>
-            <AccordionContent>{text}</AccordionContent>
-          </AccordionItem>
-        ))}
-      </Accordion>
+      <div className="mb-8 grid items-start gap-6 lg:grid-cols-[280px_minmax(0,1fr)]">
+        <nav aria-label="Разделы документации" className="space-y-3 rounded-xl border bg-card p-3 lg:sticky lg:top-4 lg:max-h-[75vh] lg:overflow-y-auto">
+          <div className="relative">
+            <Search className="text-muted-foreground pointer-events-none absolute top-2 left-2.5 size-4" />
+            <Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Поиск по справочнику" aria-label="Поиск по справочнику" className="pl-8" />
+          </div>
+          {guide.groups.map((section) => {
+            const rows = docs.filter((item) => item.group === section.id)
+            if (!rows.length) return null
+            return <div key={section.id}>
+              <p className="px-3 py-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{section.title}</p>
+              {rows.map((item) => <button key={item.id} type="button" aria-current={selected?.id === item.id ? "page" : undefined} onClick={() => openArticle(item.id)} className={`w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-muted ${selected?.id === item.id ? "bg-primary/10 font-medium text-primary" : "text-muted-foreground"}`}>{item.title}</button>)}
+            </div>
+          })}
+          {!docs.length && <p className="p-3 text-sm">Разделы не найдены.</p>}
+        </nav>
+        <div className="min-w-0 rounded-xl border bg-card p-5 sm:p-8">
+          {selected ? <GuideView article={selected} group={guide.groups.find((item) => item.id === selected.group)?.title || ""} docs={docs} onOpen={openArticle} /> : <p className="text-sm text-muted-foreground">По запросу нет разделов. Попробуйте другое ключевое слово.</p>}
+        </div>
+      </div>
+      <h2 className="mb-3 text-xl font-semibold">Каталог проверок и рекомендации</h2>
       <Tabs value={group} onValueChange={setGroup}>
         <TabsList>
           <TabsTrigger value="all">{t("all")}</TabsTrigger>
@@ -168,13 +129,9 @@ export function Docs() {
         </TabsList>
       </Tabs>
       <div className="mt-4 grid gap-2">
-        {query ? <div className="grid gap-2 sm:grid-cols-2">{filtered.map((item) => <WikiCard key={(item.id || "") + item.title} item={item} onOpen={setCard} />)}</div> : (
-          <>
-            {["platform"].filter((key) => group === "all" || group === key).map((key) => (
-              <WikiBlock key={key} title="Проверки платформы" items={filtered.filter((item) => item.g === key)} onOpen={setCard} />
-            ))}
-          </>
-        )}
+        {["platform"].filter((key) => group === "all" || group === key).map((key) => (
+          <WikiBlock key={key} title="Проверки платформы" items={filtered.filter((item) => item.g === key)} onOpen={setCard} />
+        ))}
         {!filtered.length ? <p className="text-muted-foreground text-sm">В справочнике ничего не найдено.</p> : null}
       </div>
       <Dialog open={!!card} onOpenChange={(next) => { if (!next) setCard(null) }}>
@@ -191,6 +148,45 @@ export function Docs() {
       </Dialog>
     </div>
   )
+}
+
+function GuideView({ article, group, docs, onOpen }: { article: GuideArticle; group: string; docs: GuideArticle[]; onOpen: (id: string) => void }) {
+  const index = docs.findIndex((item) => item.id === article.id)
+  const [copied, setCopied] = useState("")
+  const copy = (id: string, text: string) => {
+    void navigator.clipboard.writeText(text).then(() => {
+      setCopied(id)
+      window.setTimeout(() => setCopied((current) => current === id ? "" : current), 1500)
+    })
+  }
+  return <article id={`docs-${article.id}`} className="space-y-5">
+    <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Справочник / {group}</p>
+    <h2 className="text-2xl font-semibold tracking-tight">{article.title}</h2>
+    <p className="max-w-3xl text-sm leading-7 text-muted-foreground">{article.summary}</p>
+    {article.blocks.map((block, number) => <GuideBlockView key={article.id + number} block={block} copied={copied} onCopy={copy} />)}
+    <div className="flex flex-wrap justify-between gap-2 border-t pt-4">
+      {index > 0 && <Button variant="outline" size="sm" onClick={() => onOpen(docs[index - 1].id)}>Предыдущий раздел</Button>}
+      {index >= 0 && index < docs.length - 1 && <Button variant="outline" size="sm" onClick={() => onOpen(docs[index + 1].id)}>Следующий раздел</Button>}
+    </div>
+  </article>
+}
+
+function GuideBlockView({ block, copied, onCopy }: { block: GuideBlock; copied: string; onCopy: (id: string, text: string) => void }) {
+  if (block.kind === "p") return <p className="max-w-3xl text-sm leading-7">{block.text}</p>
+  if (block.kind === "note") return <aside className="max-w-3xl rounded-lg border border-amber-500/30 bg-amber-500/5 p-4 text-sm leading-6">{block.text}</aside>
+  if (block.kind === "steps") return <ol className="max-w-3xl list-decimal space-y-2 pl-5 text-sm leading-6">{block.items.map((item) => <li key={item}>{item}</li>)}</ol>
+  if (block.kind === "list") return <ul className="max-w-3xl list-disc space-y-2 pl-5 text-sm leading-6">{block.items.map((item) => <li key={item}>{item}</li>)}</ul>
+  if (block.kind === "code") return <div className="max-w-3xl">
+    <div className="mb-1 flex items-center justify-between gap-2"><p className="text-sm font-medium">{block.label}</p><Button variant="outline" size="sm" onClick={() => onCopy(block.text, block.text)}><Copy className="size-3.5" />{copied === block.text ? "Скопировано" : "Скопировать"}</Button></div>
+    <pre className="overflow-x-auto rounded-lg bg-muted p-3 text-xs leading-5"><code>{block.text}</code></pre>
+  </div>
+  return <div className="max-w-3xl space-y-2">{block.items.map((item) => <div key={item.name} className="rounded-lg border p-3">
+    <div className="flex flex-wrap items-start justify-between gap-2">
+      <code className="text-sm font-medium">{item.name}</code>
+      <Button variant="outline" size="sm" onClick={() => onCopy(item.name, item.name)}><Copy className="size-3.5" />{copied === item.name ? "Скопировано" : "Скопировать имя"}</Button>
+    </div>
+    <p className="mt-2 text-sm leading-6 text-muted-foreground">{item.why}</p>
+  </div>)}</div>
 }
 
 function CheckArticle({ item, copied, onCopy }: { item: WikiItem; copied: string; onCopy: (id: string) => void }) {

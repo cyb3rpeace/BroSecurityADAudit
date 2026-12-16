@@ -7,6 +7,7 @@ export function ExportButtons({ ids, modules }: { ids?: number[]; modules?: stri
   const { companyId } = useApp()
   const [note, setNote] = useState("")
   const [busy, setBusy] = useState("")
+  const [format, setFormat] = useState<"excel" | "pdf">("pdf")
 
   async function run(kind: "excel" | "pdf") {
     if (!companyId) return
@@ -27,8 +28,8 @@ export function ExportButtons({ ids, modules }: { ids?: number[]; modules?: stri
 
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <Button size="sm" disabled={!!busy} onClick={() => void run("excel")}>{busy === "excel" ? "Собирается…" : "Excel"}</Button>
-      <Button size="sm" variant="outline" disabled={!!busy} onClick={() => void run("pdf")}>{busy === "pdf" ? "Собирается…" : "PDF"}</Button>
+      <label className="flex items-center gap-2 text-sm"><span className="text-muted-foreground">Формат отчёта</span><select value={format} onChange={event => setFormat(event.target.value as "excel" | "pdf")} disabled={!!busy} className="h-9 min-w-36 rounded-lg border border-input bg-background px-3 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><option value="pdf">PDF</option><option value="excel">Excel</option></select></label>
+      <Button size="sm" disabled={!!busy} onClick={() => void run(format)}>{busy ? "Собирается…" : "Сформировать отчёт"}</Button>
       {note ? <span className="text-sm text-red-400">{note}</span> : null}
     </div>
   )

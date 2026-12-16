@@ -1,5 +1,24 @@
 export const RELEASES = [
   {
+    version: "2.6.26",
+    ru: [
+      "Карточка «Неограниченное делегирование» больше не смешивает описание сценария риска с рекомендациями: защитные действия собраны во вкладке «Рекомендации».",
+      "Справочник дополнен подробными безопасными описаниями эксплуатации и устранения для критичных ACL, потенциального RAT/загрузчика и ключевых AD-мисконфигураций.",
+      "В Threat Hunting сохранены bounded/read-only источники Windows и Linux, а результаты пилота Linux journal/auth/audit учитывают пустые и усечённые источники без ложного вывода о безопасности.",
+      "Граф доказательств занимает доступную область окна, а списки архивов расследований отображаются компактно и прокручиваются.",
+      "Обновлены PDF/экспортные контракты и документация проекта; неподтверждённые источники остаются кандидатами до фактического endpoint-пилота.",
+    ],
+    en: [
+      "The Unconstrained Delegation card now separates risk explanation from remediation guidance.",
+      "The handbook adds detailed, safe exploitation context and remediation for critical ACL, RAT/loader, and AD misconfiguration findings.",
+      "Threat Hunting retains bounded read-only Windows and Linux sources with explicit empty/truncated-source semantics.",
+      "The evidence graph fills its viewport and investigation archive lists are compact and scrollable.",
+      "PDF/export contracts and project documentation were updated; unverified sources remain candidates until endpoint acceptance.",
+    ],
+  },
+
+
+  {
     version: "2.6.24",
     ru: [
       "Threat Hunting показывает по умолчанию только высокоинформативные подозрительные события: обфусцированные и подозрительные команды, опасные службы и задачи, аномальные связи родитель–потомок и подтверждённые корреляции.",

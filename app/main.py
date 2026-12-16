@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import logging
-import os
 import os
 import re
 import secrets
 import sqlite3
 import threading
 import time
-from datetime import datetime
+import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -46,10 +47,9 @@ from app.database import (
     Company,
     ConsoleNotice,
     Inventory,
+    GraphCorrelation,
     AssistantSettings,
-    ExternalAnalysisJob,
     NotifyChannel,
-    TenantNotifyChannel,
     ScanHistory,
     AuthSession,
     SessionLocal,
@@ -59,6 +59,7 @@ from app.database import (
     verify_password,
 )
 from app.modules.account_auth import device_label, new_secret, otpauth_uri, qr_svg, totp_ok
+from app.modules.attack_paths import MemgraphStore, normalize_payload, parse_sharphound
 from app.modules.dc_hardening import scan_hardening
 from app.modules.ldap_audit import directory_picture, list_computer_names, lookup_asset, probe_directory, scan_adcs_ldap, scan_hardening_ldap, scan_hygiene_ldap, scan_trusts_ldap
 from app.modules.mitre import card as mitre_card
@@ -78,7 +79,7 @@ try:
 except Exception:
     TZ = ZoneInfo("UTC")
 
-PRODUCT_VERSION = "2.6.25"
+PRODUCT_VERSION = "2.6.28"
 
 ALLOWED_MODULES = (
     "ad_cs",
@@ -303,6 +304,83 @@ def resolve_company(user: User, db: Session, company_id: int | None) -> Company:
     return company
 
 
+
+# BloodHound integration boundary. The gateway is intentionally imported lazily so
+# the core application remains importable while the integration module evolves.
+def _bloodhound_gateway() -> Any:
+    from app.modules import bloodhound_gateway
+
+    return bloodhound_gateway
+
+
+def _bloodhound_config(company_id: int) -> dict[str, Any]:
+    """Return only public configuration status, never an upstream readiness claim.
+
+    Gateway adapter contract (pending the separately implemented module):
+    get_config(company_id) -> mapping/model with a strictly boolean enabled flag
+    and a public version; enabled must mean a real valid tenant configuration.
+    async proxy_request(request, company_id, path) -> Starlette Response.
+    The original Request, including native Authorization, is passed unchanged.
+    This layer neither reads nor returns gateway credentials or upstream URLs.
+    Public ui_url is /integrations/bloodhound/{company_id}/ui/ when enabled,
+    and None when disabled; the frontend relies on this exact local UI prefix.
+    """
+    try:
+        config = _bloodhound_gateway().get_config(company_id)
+    except (ImportError, AttributeError, KeyError, TypeError, ValueError):
+        return {"enabled": False, "company_id": company_id, "version": None, "ui_url": None}
+    if config is None:
+        return {"enabled": False, "company_id": company_id, "version": None, "ui_url": None}
+    if hasattr(config, "model_dump"):
+        config = config.model_dump()
+    elif hasattr(config, "__dict__"):
+        config = vars(config)
+    if not isinstance(config, dict):
+        return {"enabled": False, "company_id": company_id, "version": None, "ui_url": None}
+    return {
+        "enabled": config.get("enabled") is True,
+        "company_id": company_id,
+        "version": config.get("version"),
+        "ui_url": f"/integrations/bloodhound/{company_id}/ui/" if config.get("enabled") is True else None,
+    }
+
+
+def _require_bloodhound(company_id: int) -> dict[str, Any]:
+    config = _bloodhound_config(company_id)
+    if not config["enabled"]:
+        raise HTTPException(status_code=404, detail="BloodHound integration is not enabled")
+    return config
+
+
+@app.get("/api/attack-paths/bloodhound")
+def bloodhound_status(
+    company_id: int,
+    user: User = Depends(get_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    company = resolve_company(user, db, company_id)
+    # Configuration status only: this does not probe or assert upstream readiness.
+    return _bloodhound_config(company.id)
+
+
+@app.api_route(
+    "/integrations/bloodhound/{company_id}/{path:path}",
+    methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+)
+async def bloodhound_proxy(
+    company_id: int,
+    path: str,
+    request: Request,
+    user: User = Depends(get_user),
+    db: Session = Depends(get_db),
+) -> Any:
+    company = resolve_company(user, db, company_id)
+    _require_bloodhound(company.id)
+    gateway = _bloodhound_gateway()
+    # Passing the original Request preserves the native BH Authorization header.
+    # The gateway owns upstream transport and must not expose stored credentials.
+    return await gateway.proxy_request(request, company.id, path)
+
 def company_public(company: Company) -> dict[str, Any]:
     return {
         "id": company.id,
@@ -338,10 +416,10 @@ def clean_proxy(value: str) -> str:
     return raw
 
 
-def channel_row(db: Session, company_id: int) -> TenantNotifyChannel:
-    row = db.get(TenantNotifyChannel, company_id)
+def channel_row(db: Session) -> NotifyChannel:
+    row = db.get(NotifyChannel, 1)
     if row is None:
-        row = TenantNotifyChannel(id=company_id)
+        row = NotifyChannel(id=1)
         db.add(row)
         db.commit()
         db.refresh(row)
@@ -350,7 +428,6 @@ def channel_row(db: Session, company_id: int) -> TenantNotifyChannel:
 
 def mail_channel(row: NotifyChannel) -> dict[str, Any]:
     return {
-        "tenant_scoped": True,
         "server": row.smtp_server or "",
         "port": row.smtp_port or 587,
         "security": row.smtp_security or "starttls",
@@ -417,6 +494,10 @@ def inventory_public(row: Inventory) -> dict[str, Any]:
     moment = row.detected_at
     return {
         "id": row.id,
+        "finding_id": f"finding:{row.id}",
+        "edge_id": None,
+        "confidence": 1.0 if row.status in {"open", "confirmed"} else 0.6,
+        "observed_at": moment.isoformat() if moment else None,
         "hostname": row.hostname,
         "category": row.category,
         "title": repair_caption(row.title or ""),
@@ -1272,36 +1353,15 @@ def _redact_delivery(lines: list[str], secrets: list[str]) -> list[str]:
     return clean
 
 
-def _compact_delivery_errors(errors: list[str]) -> list[str]:
-    """Collapse identical channel errors so one scan creates one actionable notice."""
-    counts: dict[str, int] = {}
-    order: list[str] = []
-    for raw in errors:
-        text = str(raw).strip()
-        if not text:
-            continue
-        if text not in counts:
-            order.append(text)
-            counts[text] = 0
-        counts[text] += 1
-    compact: list[str] = []
-    for text in order:
-        count = counts[text]
-        compact.append(f"{text} (повторено {count} раз)" if count > 1 else text)
-    return compact
-
-
 def dispatch_notifications(db: Session, company: Company, scan: ScanHistory, summary_text: str, collected: list, pdf_path: str | None) -> list[str]:
     """Каждая включённая почтовая тема уходит отдельным письмом. Telegram остаётся одной сводкой."""
-    channel = channel_row(db, company.id)
+    channel = channel_row(db)
     prefs = read_notify_prefs(channel)
     chat = (company.telegram_chat or channel.telegram_chat or "").strip()
     status_key = "scan_failed" if scan.status == "failed" else "scan_done"
     errors: list[str] = []
     tg_text = alert_body(prefs, "telegram", status_key, summary_text, collected)
-    if tg_text and not (channel.telegram_token and chat):
-        errors.append("Telegram выбранной компании не настроен.")
-    elif tg_text:
+    if tg_text:
         telegram = send_summary(tg_text, pdf_path if status_key == "scan_done" else None, channel.telegram_token, chat, channel.telegram_proxy)
         if not telegram.get("ok"):
             errors.append(str(telegram.get("error") or "Telegram не доставил сводку."))
@@ -1351,8 +1411,7 @@ def dispatch_notifications(db: Session, company: Company, scan: ScanHistory, sum
         )
         if not mail.get("ok"):
             errors.append(str(mail.get("error") or f"Письмо «{TOPIC_TITLES[key]}» не ушло."))
-    redacted = _redact_delivery(errors, [channel.smtp_password or "", channel.telegram_token or ""])
-    return _compact_delivery_errors(redacted)
+    return _redact_delivery(errors, [channel.smtp_password or "", channel.telegram_token or ""])
 
 
 def apply_company_schedule(company: Company) -> None:
@@ -1737,6 +1796,19 @@ def drop_graph_product() -> None:
 @app.on_event("startup")
 def on_startup() -> None:
     init_db()
+    # Daemon scan threads cannot survive a container restart; fail closed instead of leaving endless polling.
+    stale_db = SessionLocal()
+    try:
+        cutoff = datetime.utcnow() - timedelta(minutes=15)
+        stale = stale_db.query(ScanHistory).filter(ScanHistory.status.in_(("queued", "running")), ScanHistory.started_at < cutoff).all()
+        for scan in stale:
+            scan.status = "failed"
+            scan.finished_at = datetime.utcnow()
+            scan.summary = (scan.summary or "Проверка") + " Проверка прервана: процесс исполнителя завершился или был перезапущен."
+        if stale:
+            stale_db.commit()
+    finally:
+        stale_db.close()
     try:
         from app.modules.hunting_pipeline import recover_stale_jobs
         recover_stale_jobs(hunting_store())
@@ -1804,7 +1876,6 @@ class ChatIn(BaseModel):
     finding_id: int | None = None
     history: list[ChatTurn] = Field(default_factory=list, max_length=12)
     hunting_result_id: str | None = Field(default=None, max_length=120)
-    public_research: bool = False
 
 
 class HoneyIn(BaseModel):
@@ -1896,21 +1967,19 @@ def require_superadmin(user: User) -> None:
 
 
 @app.get("/api/notifications")
-def notifications_get(company_id: int | None = None, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+def notifications_get(user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     require_superadmin(user)
-    company = resolve_company(user, db, company_id)
-    return channel_public(channel_row(db, company.id))
+    return channel_public(channel_row(db))
 
 
 @app.put("/api/notifications")
-def notifications_put(payload: NotifyIn, company_id: int | None = None, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+def notifications_put(payload: NotifyIn, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     require_superadmin(user)
     if payload.smtp_security not in {"none", "starttls", "ssl"}:
         raise HTTPException(status_code=400, detail="Защита SMTP: none, starttls или ssl")
     if not 1 <= int(payload.smtp_port) <= 65535:
         raise HTTPException(status_code=400, detail="Порт SMTP вне диапазона")
-    company = resolve_company(user, db, company_id)
-    row = channel_row(db, company.id)
+    row = channel_row(db)
     row.smtp_server = payload.smtp_server.strip()
     row.smtp_port = int(payload.smtp_port)
     row.smtp_security = payload.smtp_security
@@ -1927,7 +1996,7 @@ def notifications_put(payload: NotifyIn, company_id: int | None = None, user: Us
         note += ". Пароль SMTP обновлен"
     if payload.telegram_token:
         note += ". Токен Telegram обновлен"
-    write_audit(db, user, "notify_update", note, company.id)
+    write_audit(db, user, "notify_update", note)
     db.commit()
     return channel_public(row)
 
@@ -1937,9 +2006,8 @@ class NotifyPrefsIn(BaseModel):
 
 
 @app.get("/api/notifications/prefs")
-def notifications_prefs_get(company_id: int | None = None, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
-    company = resolve_company(user, db, company_id)
-    row = channel_row(db, company.id)
+def notifications_prefs_get(user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    row = channel_row(db)
     return {
         "topics": read_notify_prefs(row),
         "mail_ready": bool((row.smtp_server or "").strip()),
@@ -1948,9 +2016,8 @@ def notifications_prefs_get(company_id: int | None = None, user: User = Depends(
 
 
 @app.put("/api/notifications/prefs")
-def notifications_prefs_put(payload: NotifyPrefsIn, company_id: int | None = None, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
-    company = resolve_company(user, db, company_id)
-    row = channel_row(db, company.id)
+def notifications_prefs_put(payload: NotifyPrefsIn, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    row = channel_row(db)
     current = read_notify_prefs(row)
     incoming = payload.topics if isinstance(payload.topics, dict) else {}
     for key in NOTIFY_TOPICS:
@@ -1962,16 +2029,15 @@ def notifications_prefs_put(payload: NotifyPrefsIn, company_id: int | None = Non
         if "telegram" in item:
             current[key]["telegram"] = bool(item["telegram"])
     row.prefs = json.dumps(current, ensure_ascii=False)
-    write_audit(db, user, "notify_prefs", "Обновлены переключатели почты и Telegram", company.id)
+    write_audit(db, user, "notify_prefs", "Обновлены переключатели почты и Telegram")
     db.commit()
     return {"topics": current}
 
 
 @app.post("/api/notifications/test-mail")
-def notifications_test_mail(payload: NotifyTestIn, company_id: int | None = None, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, bool]:
+def notifications_test_mail(payload: NotifyTestIn, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, bool]:
     require_superadmin(user)
-    company = resolve_company(user, db, company_id)
-    row = channel_row(db, company.id)
+    row = channel_row(db)
     result = send_report(
         "BroSec Audit AD",
         "Проверка канала корпоративной почты. Если письмо дошло, отчеты и алерты пойдут этим же путем.",
@@ -1986,12 +2052,9 @@ def notifications_test_mail(payload: NotifyTestIn, company_id: int | None = None
 
 
 @app.post("/api/notifications/test-telegram")
-def notifications_test_telegram(company_id: int | None = None, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, bool]:
+def notifications_test_telegram(user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, bool]:
     require_superadmin(user)
-    company = resolve_company(user, db, company_id)
-    row = channel_row(db, company.id)
-    if not row.telegram_token or not row.telegram_chat:
-        raise HTTPException(status_code=400, detail="Telegram выбранной компании не настроен")
+    row = channel_row(db)
     result = send_summary(
         "BroSec Audit AD: канал Telegram работает. Сюда придут алерты и паспорт домена.",
         None,
@@ -2337,57 +2400,6 @@ def asset_context(company_id: int, name: str, user: User = Depends(get_user), db
 _picture_cache: dict[int, tuple[float, dict[str, Any]]] = {}
 
 
-def catalog_coverage(picture: dict[str, Any], windows: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Collection metadata only: completion is not a security verdict."""
-    windows = windows or {}
-    def probe(data: Any) -> str:
-        if not isinstance(data, dict):
-            return "not_tested"
-        if data.get("ok") is False:
-            return "unavailable"
-        if data.get("ok") is True:
-            return "collected"
-        return "unknown"
-    ldap = probe(picture)
-    controllers = windows.get("controllers") or []
-    readable = sum(1 for row in controllers if row.get("ok") is True)
-    if not controllers:
-        dc_state = "not_tested"
-    elif not readable:
-        dc_state = "unavailable"
-    elif readable == len(controllers):
-        dc_state = "collected"
-    else:
-        dc_state = "partial"
-    dns = windows.get("dns")
-    return {
-        "contract": "ad-catalog-coverage.v1",
-        "meaning": "Состояние сбора данных, не заключение о безопасности",
-        "scope": {"discovered_dcs": len(picture.get("dcs") or []), "probed_dcs": len(controllers), "readable_dcs": readable},
-        "sections": {
-            "forest_domain": {"state": ldap, "method": "LDAP", "limitations": ["Нет гарантии покрытия всех доменов леса."]},
-            "topology": {"state": ldap, "method": "LDAP", "limitations": ["Инвентаризация не подтверждает исправность репликации."]},
-            "dns": {"state": ("partial" if isinstance(dns, dict) and dns.get("ok") is True and dns.get("collection_state") == "partial" else probe(dns)), "method": "Windows DNS probe", "limitations": ["ACL зон и TCP-пробы ограничены одним DNS-хостом и бюджетом сбора. Effective access, UDP/DNS health и полный охват леса не подтверждены."]},
-            "trusts": {"state": (
-                "unavailable" if isinstance(windows.get("trusts"), dict) and windows["trusts"].get("ok") is False
-                else "collected" if isinstance(windows.get("trusts"), dict) and windows["trusts"].get("ok") is True
-                else "partial" if windows.get("trusts") else "not_tested"
-            ), "method": "LDAP metadata / TCP probe", "limitations": ["Доступность TCP LDAP не подтверждает аутентификацию или безопасность доверия.", "Пустой список probe не доказывает отсутствие доверий.", "Флаги SID filtering, selective authentication и шифрования требуют явных атрибутов доверия."]},
-            "gpo": {"state": ("partial" if isinstance(windows.get("gpo_collection"), dict) and windows["gpo_collection"].get("ok") is True else probe(windows.get("gpo_collection"))), "method": "Bounded SYSVOL parser", "limitations": ["Конфликт не является effective policy.", "ADMX/ADML, audit.csv и полное применение политик не подтверждены."]},
-            "dc_posture": {"state": dc_state, "method": "Bounded WinRM/SSH controller probe", "limitations": ["Доступ к части контроллеров не подтверждает полный охват леса или event/registry checks."]},
-        },
-    }
-
-
-@app.get("/api/directory/coverage")
-def directory_coverage_api(company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
-    company = resolve_company(user, db, company_id)
-    cached = _picture_cache.get(company.id)
-    picture = cached[1] if cached else {}
-    return {"ok": bool(cached), "cached_only": True, "coverage": catalog_coverage(picture),
-            "message": "Использован LDAP cache; новые сетевые проверки не запускаются."}
-
-
 @app.get("/api/directory/picture")
 def directory_picture_api(company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     company = resolve_company(user, db, company_id)
@@ -2403,8 +2415,6 @@ def directory_picture_api(company_id: int, user: User = Depends(get_user), db: S
     connection["ldap_ssl"] = mode == "ldaps"
     connection["ldap_port"] = 636 if mode == "ldaps" else int(company.ldap_port or 389)
     picture = directory_picture(connection)
-    if isinstance(picture, dict):
-        picture["coverage"] = catalog_coverage(picture)
     _picture_cache[company.id] = (now, picture)
     return picture
 
@@ -2453,13 +2463,13 @@ def directory_windows(company_id: int, part: str = "", user: User = Depends(get_
         }
     diff = gpo_conflicts(win, names)
     zones = dns_zones(win)
-    zones["wildcard"] = picture.get("wildcard") if picture.get("ok") is True and isinstance(picture.get("wildcard"), bool) else None
+    zones["wildcard"] = bool(picture.get("wildcard"))
     matrix = []
     for row in controllers:
         for partner in row.get("partners") or []:
             matrix.append({"source": row.get("host") or "", **partner})
     readable = sum(1 for row in controllers if row.get("ok"))
-    result = {
+    return {
         "ok": bool(readable or diff.get("ok") or zones.get("ok")),
         "controllers": controllers,
         "conflicts": diff.get("conflicts") or [],
@@ -2469,9 +2479,6 @@ def directory_windows(company_id: int, part: str = "", user: User = Depends(get_
         "dns": zones,
         "message": f"Контроллеров ответило: {readable} из {len(hosts[:6])}. Связей репликации: {len(matrix)}. {diff.get('message') or ''} {zones.get('message') or ''}".strip(),
     }
-    result["gpo_collection"] = {key: diff.get(key) for key in ("ok", "message", "collection_state", "collection", "limitations", "effective_policy_verified", "link_metadata")}
-    result["coverage"] = catalog_coverage(picture, result)
-    return result
 
 
 @app.get("/api/companies")
@@ -2540,6 +2547,322 @@ def create_user(payload: UserIn, user: User = Depends(get_user), db: Session = D
     db.commit()
     return {"ok": True}
 
+
+
+
+@app.get("/api/v1/attack-paths/jobs/{job_id}")
+def attack_paths_job(job_id: str, company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    company = resolve_company(user, db, company_id)
+    try: scan_id = int(job_id)
+    except ValueError: raise HTTPException(status_code=404, detail="Задание не найдено")
+    scan = db.query(ScanHistory).filter(ScanHistory.id == scan_id, ScanHistory.company_id == company.id, ScanHistory.module == "attack_paths_import").first()
+    if scan is None: raise HTTPException(status_code=404, detail="Задание не найдено")
+    try: payload = json.loads(scan.log or "{}")
+    except ValueError: payload = {}
+    return {"id": str(scan.id), "company_id": company.id, "status": scan.status, "progress": payload.get("progress", 0), **payload}
+
+def persist_graph_correlations(db: Session, company_id: int, snapshot_id: int, findings: list[Inventory], graph) -> int:
+    count = 0
+    for finding in findings:
+        host = (finding.hostname or "").lower()
+        severity = {"critical": 100, "high": 85, "medium": 65, "low": 40}.get((finding.severity or "").lower(), 25)
+        for node in graph.nodes.values():
+            if host and (host == node.name.lower() or host in node.name.lower()):
+                db.add(GraphCorrelation(company_id=company_id, snapshot_id=snapshot_id, finding_id=f"finding:{finding.id}", node_id=node.id, source_module=finding.category or "inventory", confidence=severity, observed_at=finding.detected_at or datetime.utcnow(), last_seen_at=datetime.utcnow(), status="active" if finding.status in {"open", "confirmed"} else "stale", evidence_json=json.dumps({"title": finding.title, "vuln_id": finding.vuln_id, "severity": finding.severity}, ensure_ascii=False)))
+                count += 1
+    return count
+
+SHARPHOUND_COLLECTOR = BASE_DIR / "collectors" / "SharpHound_v2.17.1_windows_x86.zip"
+SHARPHOUND_SHA256 = "638d6d408f87067a664b381efc11dae5d76bcbfb451452453145f963c709b24a"
+
+@app.get("/api/v1/attack-paths/collector")
+def attack_paths_collector(user: User = Depends(get_user)) -> dict[str, Any]:
+    available = SHARPHOUND_COLLECTOR.is_file()
+    return {"name": "SharpHound", "version": "2.17.1", "architecture": "windows_x86", "available": available, "download_url": "/api/v1/attack-paths/collector/download" if available else None, "sha256": SHARPHOUND_SHA256, "instructions": ["Используйте только в разрешённом домене и согласованное окно аудита.", "На Windows запустите PowerShell от имени администратора.", "Распакуйте ZIP на Windows и запустите SharpHound.exe с согласованным профилем сбора.", "Загрузите полученный ZIP-результат без распаковки на вкладке «Пути атак».", "Не передавайте архив третьим лицам; он может содержать чувствительные AD-данные."]}
+
+@app.get("/api/v1/attack-paths/collector/download")
+def attack_paths_collector_download(user: User = Depends(get_user)) -> FileResponse:
+    if not SHARPHOUND_COLLECTOR.is_file():
+        raise HTTPException(status_code=503, detail="Проверенный SharpHound collector временно недоступен")
+    return FileResponse(SHARPHOUND_COLLECTOR, media_type="application/zip", filename=SHARPHOUND_COLLECTOR.name, headers={"X-Content-SHA256": SHARPHOUND_SHA256, "Cache-Control": "no-store"})
+
+@app.post("/api/v1/attack-paths/upload")
+async def attack_paths_upload(company_id: int, archive: UploadFile = File(...), background: bool = False, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    company = resolve_company(user, db, company_id)
+    if not (archive.filename or "").lower().endswith(".zip"):
+        raise HTTPException(status_code=415, detail="Загрузите ZIP-архив SharpHound")
+    data = await archive.read()
+    if background and len(data) > 32 * 1024 * 1024:
+        job = ScanHistory(company_id=company.id, module="attack_paths_import", target_dc=company.dc_host or company.domain, status="queued", started_at=datetime.utcnow(), summary="SharpHound import queued", log=json.dumps({"progress": 0, "filename": archive.filename}, ensure_ascii=False), actor=user.full_name or user.username)
+        db.add(job); db.commit(); db.refresh(job)
+        def import_job() -> None:
+            worker_db = SessionLocal(); stored = worker_db.get(ScanHistory, job.id)
+            try:
+                stored.status = "running"; stored.log = json.dumps({"progress": 10, "filename": archive.filename}, ensure_ascii=False); worker_db.commit()
+                graph, stats = parse_sharphound(data); stored.log = json.dumps({"progress": 70, "filename": archive.filename, "stats": stats}, ensure_ascii=False); worker_db.commit()
+                snapshot = {"version": 1, "kind": "sharphound", "filename": archive.filename, "stats": stats, "graph": graph.snapshot_json()}
+                scan = ScanHistory(company_id=company.id, module="attack_paths", target_dc=company.dc_host or company.domain, status="completed", started_at=datetime.utcnow(), finished_at=datetime.utcnow(), summary=f"SharpHound: {len(graph.nodes)} узлов, {len(graph.edges)} связей", log=json.dumps(snapshot, ensure_ascii=False), actor="background")
+                worker_db.add(scan); worker_db.commit(); worker_db.refresh(scan)
+                try: import asyncio; asyncio.run(MemgraphStore().replace_snapshot(company.id, scan.id, graph))
+                except Exception: pass
+                stored.status = "completed"; stored.finished_at = datetime.utcnow(); stored.log = json.dumps({"progress": 100, "snapshot_id": scan.id, "stats": stats}, ensure_ascii=False); worker_db.commit()
+            except Exception as exc:
+                stored.status = "failed"; stored.finished_at = datetime.utcnow(); stored.log = json.dumps({"progress": 100, "error": str(exc)}, ensure_ascii=False); worker_db.commit()
+            finally: worker_db.close()
+        threading.Thread(target=import_job, daemon=True).start()
+        return {"job_id": str(job.id), "status": "queued"}
+
+    try:
+        graph, stats = parse_sharphound(data)
+    except (ValueError, OSError, json.JSONDecodeError, zipfile.BadZipFile) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not graph.nodes:
+        raise HTTPException(status_code=422, detail="В архиве не найдены users/computers/groups/domains JSON")
+    snapshot = {"version": 1, "kind": "sharphound", "filename": archive.filename, "stats": stats, "graph": graph.snapshot_json()}
+    scan = ScanHistory(company_id=company.id, module="attack_paths", target_dc=company.dc_host or company.domain, status="completed", started_at=datetime.utcnow(), finished_at=datetime.utcnow(), summary=f"SharpHound: {len(graph.nodes)} узлов, {len(graph.edges)} связей", log=json.dumps(snapshot, ensure_ascii=False), actor=user.full_name or user.username)
+    db.add(scan); db.commit(); db.refresh(scan)
+    graph_backend = "sqlite_fallback"
+    try:
+        graph_backend = (await MemgraphStore().replace_snapshot(company.id, scan.id, graph))["backend"]
+    except Exception as exc:
+        log.warning("Memgraph unavailable; SQLite fallback remains active: %s", exc)
+    snapshot["graph_backend"] = graph_backend
+    scan.log = json.dumps(snapshot, ensure_ascii=False)
+    findings = db.query(Inventory).filter(Inventory.company_id == company.id).all()
+    correlations = persist_graph_correlations(db, company.id, scan.id, findings, graph)
+    db.commit()
+    return {"snapshot_id": scan.id, "correlations": correlations, "stats": stats, "graph_backend": graph_backend, "nodes": graph.snapshot_json()["nodes"][:5000]}
+
+
+def graph_correlation(db: Session, company_id: int, graph) -> dict[str, Any]:
+    correlation: dict[str, Any] = {"nodes": {}, "edges": {}, "edge_context": [], "accounts": {}}
+    findings = db.query(Inventory).filter(Inventory.company_id == company_id).all()
+    for finding in findings:
+        host = (finding.hostname or "").lower()
+        severity = {"critical": 100, "high": 75, "medium": 45, "low": 20}.get((finding.severity or "").lower(), 10)
+        text_value = f"{finding.title} {finding.detail} {finding.tags}".lower()
+        compromised = any(token in text_value for token in ("compromised", "компромет", "credential theft", "захват учет"))
+        for node in graph.nodes.values():
+            if host and (host == node.name.lower() or host in node.name.lower()):
+                entry = correlation["nodes"].setdefault(node.id, {"session_spread": 0, "incident_score": 0, "compromised": False, "finding_ids": [], "observed_at": []})
+                entry["incident_score"] = max(entry["incident_score"], severity)
+                entry["compromised"] = entry["compromised"] or compromised
+                entry["finding_ids"].append(f"finding:{finding.id}")
+                if finding.detected_at: entry["observed_at"].append(finding.detected_at.isoformat())
+    # SharpHound HasSession edges provide the authoritative privileged-session spread.
+    for edge in graph.edges:
+        if edge.relation != "HasSession": continue
+        entry = correlation["nodes"].setdefault(edge.source, {"session_spread": 0, "incident_score": 0, "compromised": False, "finding_ids": [], "observed_at": []})
+        entry["session_spread"] += 1
+        account = correlation["accounts"].setdefault(edge.source, {"session_hosts": [], "session_spread": 0})
+        account["session_hosts"].append(edge.target); account["session_spread"] += 1
+        edge.properties.update({"active": True, "session_spread": account["session_spread"], "confidence": float((edge.properties or {}).get("confidence", 1.0))})
+    for node_id, entry in correlation["nodes"].items():
+        if entry["session_spread"] >= 3:
+            entry["incident_score"] = max(entry["incident_score"], min(100, 40 + entry["session_spread"] * 10))
+    for edge in graph.edges:
+        source_context = correlation["nodes"].get(edge.source, {})
+        multiplier = 1.0 + min(1.0, float(source_context.get("incident_score", 0)) / 200.0) + min(0.75, float(source_context.get("session_spread", 0)) / 20.0)
+        if source_context.get("compromised"): multiplier += 0.5
+        key = f"{edge.source}->{edge.target}:{edge.relation}"
+        correlation["edges"][key] = {"effective_multiplier": round(multiplier, 4), "finding_ids": source_context.get("finding_ids", []), "confidence": float((edge.properties or {}).get("confidence", 1.0))}
+        correlation["edge_context"].append({"key": key, "multiplier": round(multiplier, 4)})
+    return correlation
+
+@app.get("/api/v1/attack-paths/search")
+async def attack_paths_search(source_node: str, target_node: str = "", company_id: int = 0, snapshot_id: int | None = None, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    company = resolve_company(user, db, company_id)
+    row = db.query(ScanHistory).filter(ScanHistory.company_id == company.id, ScanHistory.module == "attack_paths", *([ScanHistory.id == snapshot_id] if snapshot_id else [])).order_by(ScanHistory.id.desc()).first()
+    if row is None or not row.log: raise HTTPException(status_code=404, detail="Сначала загрузите SharpHound ZIP")
+    snapshot = json.loads(row.log); graph = normalize_payload(snapshot["graph"])
+    def find(value): return next((n.id for n in graph.nodes.values() if n.id == value or n.name.lower() == value.lower()), value)
+    source, target = find(source_node), find(target_node) if target_node else next((n.id for n in graph.nodes.values() if n.high_privileged), "")
+    correlation = graph_correlation(db, company.id, graph)
+    result = None
+    graph_backend = "sqlite_fallback"
+    try:
+        result = await MemgraphStore().shortest_path(company.id, source, target, snapshot_id or row.id, correlation)
+        if result: graph_backend = "memgraph"
+    except Exception as exc:
+        log.warning("Memgraph search unavailable; SQLite fallback remains active: %s", exc)
+    if not result: result = graph.path(source, target, correlation) if target else []
+    if not result: raise HTTPException(status_code=404, detail="Путь между узлами не найден")
+    return {"source": source, "target": target, "graph_backend": graph_backend, **result}
+
+class AttackGraphIn(BaseModel):
+    nodes: list[dict[str, Any]] = Field(default_factory=list)
+    edges: list[dict[str, Any]] = Field(default_factory=list)
+    findings: list[dict[str, Any]] = Field(default_factory=list)
+
+
+@app.post("/api/attack-paths/graph")
+def attack_paths_graph(payload: AttackGraphIn, company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    company = resolve_company(user, db, company_id)
+    graph = normalize_payload(payload.model_dump())
+    source = next((n["id"] for n in graph.nodes.values() if n.high_privileged is False), "")
+    target = next((n["id"] for n in graph.nodes.values() if n.high_privileged), "")
+    result = graph.path(source, target) if source and target else []
+    return {"company_id": company.id, "graph": graph.snapshot_json(), "default_path": result, "bottlenecks": graph.bottlenecks([source] if source else [], [target] if target else [])}
+
+
+@app.post("/api/attack-paths/snapshots")
+def attack_paths_snapshot(payload: AttackGraphIn, company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Validate and persist an AD graph snapshot as a scan record.
+
+    The payload is the stable ingestion boundary for LDAP/AD collectors. It is
+    intentionally bounded and stores a portable JSON snapshot in ScanHistory.
+    """
+    company = resolve_company(user, db, company_id)
+    graph = normalize_payload(payload.model_dump())
+    if not graph.nodes:
+        raise HTTPException(status_code=422, detail="Граф не содержит узлов")
+    snapshot = {"version": 1, "kind": "attack_graph", "created_at": datetime.now(timezone.utc).isoformat(), "graph": graph.snapshot_json()}
+    scan = ScanHistory(company_id=company.id, module="attack_paths", target_dc=company.dc_host or company.domain, status="completed", started_at=datetime.utcnow(), finished_at=datetime.utcnow(), summary=f"Узлов: {len(graph.nodes)}, связей: {len(graph.edges)}", log=json.dumps(snapshot, ensure_ascii=False), actor=user.full_name or user.username)
+    db.add(scan); db.commit(); db.refresh(scan)
+    return {"snapshot_id": scan.id, "created_at": snapshot["created_at"], "nodes": len(graph.nodes), "edges": len(graph.edges)}
+
+
+@app.get("/api/attack-paths/snapshots")
+def attack_paths_snapshots(company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    company = resolve_company(user, db, company_id)
+    rows = db.query(ScanHistory).filter(ScanHistory.company_id == company.id, ScanHistory.module == "attack_paths").order_by(ScanHistory.id.desc()).limit(52).all()
+    return [{"id": row.id, "created_at": row.finished_at.isoformat() if row.finished_at else "", "summary": row.summary or ""} for row in rows]
+
+@app.get("/api/attack-paths/session-summary")
+def attack_paths_session_summary(snapshot_id: int, company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    company = resolve_company(user, db, company_id)
+    row = db.query(ScanHistory).filter(ScanHistory.id == snapshot_id, ScanHistory.company_id == company.id, ScanHistory.module == "attack_paths").first()
+    if row is None: raise HTTPException(status_code=404, detail="Снимок не найден")
+    graph = normalize_payload(json.loads(row.log or "{}").get("graph", {})); correlation = graph_correlation(db, company.id, graph)
+    accounts = []
+    for account_id, item in correlation.get("accounts", {}).items():
+        node = graph.nodes.get(account_id)
+        if not node: continue
+        accounts.append({"id": account_id, "name": node.name, "kind": node.kind, "tier": node.properties.get("tier", 3), "session_spread": item["session_spread"], "session_hosts": sorted(set(item["session_hosts"])), "compromised": bool((correlation.get("nodes", {}).get(account_id) or {}).get("compromised")), "incident_score": (correlation.get("nodes", {}).get(account_id) or {}).get("incident_score", 0)})
+    accounts.sort(key=lambda item: (-item["session_spread"], item["name"]))
+    return {"snapshot_id": snapshot_id, "privileged_accounts": accounts, "accounts_at_risk": sum(1 for item in accounts if item["session_spread"] >= 3 or item["compromised"]), "total_sessions": sum(item["session_spread"] for item in accounts)}
+
+@app.get("/api/attack-paths/compare")
+def attack_paths_compare(from_snapshot: int, to_snapshot: int, company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    company = resolve_company(user, db, company_id)
+    rows = {row.id: row for row in db.query(ScanHistory).filter(ScanHistory.company_id == company.id, ScanHistory.module == "attack_paths", ScanHistory.id.in_([from_snapshot, to_snapshot])).all()}
+    if from_snapshot not in rows or to_snapshot not in rows: raise HTTPException(status_code=404, detail="Снимок не найден")
+    before = normalize_payload(json.loads(rows[from_snapshot].log or "{}").get("graph", {})).snapshot_json()
+    after = normalize_payload(json.loads(rows[to_snapshot].log or "{}").get("graph", {})).snapshot_json()
+    before_graph = normalize_payload(json.loads(rows[from_snapshot].log or "{}").get("graph", {})); after_graph = normalize_payload(json.loads(rows[to_snapshot].log or "{}").get("graph", {}))
+    bn = set(before_graph.nodes); an = set(after_graph.nodes); be = {(e.source,e.target,e.relation) for e in before_graph.edges}; ae = {(e.source,e.target,e.relation) for e in after_graph.edges}
+    before_corr = graph_correlation(db, company.id, before_graph); after_corr = graph_correlation(db, company.id, after_graph)
+    before_paths = []; after_paths = []
+    sources = [n.id for n in before_graph.nodes.values() if not n.high_privileged][:50]; targets = [n.id for n in before_graph.nodes.values() if n.high_privileged][:20]
+    for source in sources:
+        for target in targets:
+            path = before_graph.path(source, target, before_corr)
+            if path: before_paths.append({"source": source, "target": target, **path})
+    sources = [n.id for n in after_graph.nodes.values() if not n.high_privileged][:50]; targets = [n.id for n in after_graph.nodes.values() if n.high_privileged][:20]
+    for source in sources:
+        for target in targets:
+            path = after_graph.path(source, target, after_corr)
+            if path: after_paths.append({"source": source, "target": target, **path})
+    before_map = {(p["source"],p["target"]): p for p in before_paths}; after_map = {(p["source"],p["target"]): p for p in after_paths}; common = set(before_map) & set(after_map)
+    path_changes = [{"source": source, "target": target, "before": {"cost": before_map[(source,target)]["cost"], "risk_level": before_map[(source,target)]["risk_level"], "session_sprawl_score": before_map[(source,target)]["session_sprawl_score"]}, "after": {"cost": after_map[(source,target)]["cost"], "risk_level": after_map[(source,target)]["risk_level"], "session_sprawl_score": after_map[(source,target)]["session_sprawl_score"]}, "cost_delta": round(after_map[(source,target)]["cost"] - before_map[(source,target)]["cost"], 4), "risk_changed": before_map[(source,target)]["risk_level"] != after_map[(source,target)]["risk_level"]} for source,target in sorted(common)]
+    return {"from_snapshot": from_snapshot, "to_snapshot": to_snapshot, "new_nodes": sorted(an-bn), "removed_nodes": sorted(bn-an), "new_edges": [list(e) for e in sorted(ae-be)], "removed_edges": [list(e) for e in sorted(be-ae)], "before_path_count": len(before_paths), "after_path_count": len(after_paths), "path_changes": path_changes, "new_paths": sorted([list(key) for key in set(after_map)-set(before_map)]), "remediated_paths": sorted([list(key) for key in set(before_map)-set(after_map)])}
+
+@app.get("/api/attack-paths/bottlenecks")
+def attack_paths_bottlenecks(snapshot_id: int, company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    company = resolve_company(user, db, company_id)
+    row = db.query(ScanHistory).filter(ScanHistory.id == snapshot_id, ScanHistory.company_id == company.id, ScanHistory.module == "attack_paths").first()
+    if row is None: raise HTTPException(status_code=404, detail="Снимок не найден")
+    graph = normalize_payload(json.loads(row.log or "{}").get("graph", {})); sources = [n.id for n in graph.nodes.values() if not n.high_privileged]; targets = [n.id for n in graph.nodes.values() if n.high_privileged]
+    return {"snapshot_id": snapshot_id, "bottlenecks": graph.bottlenecks(sources, targets)}
+
+@app.get("/api/attack-paths/nodes/search")
+def attack_paths_nodes_search(company_id: int, q: str, snapshot_id: int | None = None, limit: int = 25, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Search AD nodes inside one tenant snapshot without returning the full graph."""
+    company = resolve_company(user, db, company_id)
+    term = q.strip().lower()
+    if len(term) < 2:
+        raise HTTPException(status_code=422, detail="Введите минимум 2 символа")
+    row = db.query(ScanHistory).filter(ScanHistory.company_id == company.id, ScanHistory.module == "attack_paths", *([ScanHistory.id == snapshot_id] if snapshot_id else [])).order_by(ScanHistory.id.desc()).first()
+    if row is None or not row.log:
+        raise HTTPException(status_code=404, detail="Сначала загрузите SharpHound ZIP")
+    graph = normalize_payload(json.loads(row.log).get("graph", {})); limit = max(1, min(limit, 50))
+    matches = [graph.node_json(node) for node in graph.nodes.values() if term in node.name.lower() or term in node.id.lower()]
+    matches.sort(key=lambda node: (not node["high_privileged"], node["name"].lower()))
+    return {"snapshot_id": row.id, "nodes": matches[:limit], "total": len(matches)}
+
+@app.get("/api/attack-paths/queries")
+def attack_paths_queries(user: User = Depends(get_user)) -> dict[str, Any]:
+    """List bounded, read-only BloodHound-style attack queries."""
+    return {"queries": [
+        {"id": "shortest_to_tier0", "title": "Кратчайшие пути до Tier-0", "description": "Пути от выбранного узла к привилегированным AD-объектам с учётом корреляции риска."},
+        {"id": "dangerous_acl", "title": "Опасные ACL и права", "description": "GenericAll, DCSync, WriteDacl, WriteOwner и другие критические отношения."},
+        {"id": "active_sessions", "title": "Активные сессии Tier-0", "description": "Только HasSession с активным статусом; findings не становятся узлами."},
+        {"id": "roasting_candidates", "title": "Кандидаты на Kerberoast/AS-REP", "description": "Узлы, отмеченные SharpHound как Kerberoastable или ASREPRoastable."},
+    ]}
+
+
+@app.get("/api/attack-paths/query")
+def attack_paths_query(query_id: str, company_id: int, node_id: str = "", snapshot_id: int | None = None, limit: int = 100, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Execute one bounded read-only attack query; never returns the full graph."""
+    company = resolve_company(user, db, company_id)
+    row = db.query(ScanHistory).filter(ScanHistory.company_id == company.id, ScanHistory.module == "attack_paths", *([ScanHistory.id == snapshot_id] if snapshot_id else [])).order_by(ScanHistory.id.desc()).first()
+    if row is None or not row.log:
+        raise HTTPException(status_code=404, detail="Сначала загрузите SharpHound ZIP")
+    graph = normalize_payload(json.loads(row.log).get("graph", {})); limit = max(1, min(limit, 250))
+    if query_id == "dangerous_acl":
+        relations = {"GenericAll", "DCSync", "WriteDacl", "WriteOwner", "GenericWrite", "AllExtendedRights", "ForceChangePassword"}
+        edges = [graph.edge_json(edge) for edge in graph.edges if edge.relation in relations and (not node_id or edge.source == node_id or edge.target == node_id)][:limit]
+        return {"query_id": query_id, "snapshot_id": row.id, "graph": {"nodes": [graph.node_json(graph.nodes[i]) for e in edges for i in (e["source"], e["target"]) if i in graph.nodes][:limit], "edges": edges}, "total": len(edges)}
+    if query_id == "active_sessions":
+        edges = [graph.edge_json(edge) for edge in graph.edges if edge.relation == "HasSession" and str((edge.properties or {}).get("active", "true")).lower() in {"true", "1", "yes"} and (not node_id or edge.source == node_id or edge.target == node_id)][:limit]
+        return {"query_id": query_id, "snapshot_id": row.id, "graph": {"nodes": [graph.node_json(graph.nodes[i]) for e in edges for i in (e["source"], e["target"]) if i in graph.nodes][:limit], "edges": edges}, "total": len(edges)}
+    if query_id == "roasting_candidates":
+        relations = {"Kerberoastable", "ASREPRoastable"}; edges = [graph.edge_json(edge) for edge in graph.edges if edge.relation in relations and (not node_id or edge.source == node_id or edge.target == node_id)][:limit]
+        return {"query_id": query_id, "snapshot_id": row.id, "graph": {"nodes": [graph.node_json(graph.nodes[i]) for e in edges for i in (e["source"], e["target"]) if i in graph.nodes][:limit], "edges": edges}, "total": len(edges)}
+    if query_id == "shortest_to_tier0":
+        source = node_id or next((n.id for n in graph.nodes.values() if not n.high_privileged), "")
+        targets = [n.id for n in graph.nodes.values() if n.high_privileged][:20]; correlation = graph_correlation(db, company.id, graph)
+        paths = [{"source": source, "target": target, **path} for target in targets if (path := graph.path(source, target, correlation))][:limit]
+        paths.sort(key=lambda item: item.get("cost", 999999))
+        return {"query_id": query_id, "snapshot_id": row.id, "paths": paths[:limit], "total": len(paths)}
+    raise HTTPException(status_code=400, detail="Неизвестный attack query")
+
+@app.get("/api/attack-paths/context")
+def attack_paths_context(company_id: int, node_id: str = "", depth: int = 1, limit: int = 250, tier: int | None = None, relations: str = "", active_sessions: bool = False, min_confidence: float = 0.0, critical_only: bool = False, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Return a bounded BloodHound-style exploration context, never the full graph."""
+    company = resolve_company(user, db, company_id)
+    row = db.query(ScanHistory).filter(ScanHistory.company_id == company.id, ScanHistory.module == "attack_paths").order_by(ScanHistory.id.desc()).first()
+    if row is None or not row.log:
+        return {"company_id": company.id, "snapshot": None, "graph": {"nodes": [], "edges": []}, "findings": [], "warnings": ["Загрузите SharpHound ZIP для построения графа AD."]}
+    graph = normalize_payload(json.loads(row.log).get("graph", {}))
+    depth = max(0, min(depth, 2)); limit = max(20, min(limit, 500))
+    relation_set = {item.strip() for item in relations.split(",") if item.strip()}
+    selected = {node_id} if node_id in graph.nodes else {ident for ident, node in graph.nodes.items() if node.high_privileged}
+    if not selected:
+        selected = set(list(graph.nodes)[:20])
+    for _ in range(depth):
+        selected.update(edge.source for edge in graph.edges if edge.target in selected and (not relation_set or edge.relation in relation_set))
+        selected.update(edge.target for edge in graph.edges if edge.source in selected and (not relation_set or edge.relation in relation_set))
+    selected = set(list(selected)[:limit])
+    edges = [edge for edge in graph.edges if edge.source in selected and edge.target in selected and (not relation_set or edge.relation in relation_set) and (not active_sessions or edge.relation == "HasSession" and str((edge.properties or {}).get("active", "true")).lower() in {"true", "1", "yes"}) and float((edge.properties or {}).get("confidence", 1.0)) >= max(0.0, min_confidence) and (not critical_only or edge.weight >= 3.0 or edge.relation in {"DCSync", "GenericAll", "WriteDacl", "WriteOwner"})][:limit * 4]
+    used = {value for edge in edges for value in (edge.source, edge.target)} | ({node_id} if node_id in graph.nodes else set())
+    nodes = [graph.node_json(graph.nodes[ident]) for ident in selected if ident in used or graph.nodes[ident].high_privileged]
+    findings = [inventory_public(item) for item in db.query(Inventory).filter(Inventory.company_id == company.id).all() if item.vuln_id]
+    return {"company_id": company.id, "snapshot": {"id": row.id, "created_at": row.finished_at.isoformat() if row.finished_at else "", "source": "sharphound", "filename": json.loads(row.log).get("filename", "")}, "graph": {"nodes": nodes, "edges": [graph.edge_json(edge) for edge in edges]}, "findings": findings, "context": {"node_id": node_id or None, "depth": depth, "limit": limit, "total_nodes": len(graph.nodes), "total_edges": len(graph.edges)}, "warnings": []}
+
+@app.get("/api/attack-paths")
+def attack_paths(company_id: int, tier: int | None = None, relations: str = "", active_sessions: bool = False, min_confidence: float = 0.0, critical_only: bool = False, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    company = resolve_company(user, db, company_id)
+    row = db.query(ScanHistory).filter(ScanHistory.company_id == company.id, ScanHistory.module == "attack_paths").order_by(ScanHistory.id.desc()).first()
+    if row is None or not row.log:
+        return {"company_id": company.id, "snapshot": None, "graph": {"nodes": [], "edges": []}, "paths": [], "bottlenecks": [], "findings": [], "warnings": ["Загрузите SharpHound ZIP для построения графа AD."]}
+    snapshot = json.loads(row.log); graph = normalize_payload(snapshot.get("graph", {}))
+    findings = [inventory_public(item) for item in db.query(Inventory).filter(Inventory.company_id == company.id).all() if item.vuln_id]
+    relation_set = {item.strip() for item in relations.split(",") if item.strip()}
+    filtered = graph.filtered(tier=tier, relations=relation_set or None, active_sessions=active_sessions, min_confidence=max(0.0, min_confidence), critical_only=critical_only)
+    correlation_rows = db.query(GraphCorrelation).filter(GraphCorrelation.company_id == company.id, GraphCorrelation.snapshot_id == row.id).all()
+    correlations = [{"id": item.id, "finding_id": item.finding_id, "node_id": item.node_id, "edge_id": item.edge_id or None, "confidence": item.confidence / 100.0, "observed_at": item.observed_at.isoformat() if item.observed_at else None, "last_seen_at": item.last_seen_at.isoformat() if item.last_seen_at else None, "status": item.status, "source_module": item.source_module} for item in correlation_rows]
+    return {"company_id": company.id, "snapshot": {"id": row.id, "created_at": row.finished_at.isoformat() if row.finished_at else "", "source": "sharphound", "filename": snapshot.get("filename", "")}, "graph": filtered, "graph_total": graph.snapshot_json(), "filters": {"tier": tier, "relations": sorted(relation_set), "active_sessions": active_sessions, "min_confidence": min_confidence, "critical_only": critical_only}, "paths": [], "bottlenecks": [], "findings": findings, "correlations": correlations, "warnings": []}
 
 @app.get("/api/dashboard")
 def dashboard(company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
@@ -3435,53 +3758,8 @@ def ask_llm(company: Company, rows: list[Inventory], question: str, settings: di
     raise RuntimeError("Модель вернула ответ в неизвестном формате")
 
 
-@app.get("/api/threat-hunting/research-references")
-def hunting_research_references(user: User = Depends(get_user)):
-    from app.modules.hunting_ai import reference_catalog
-    return {"references": reference_catalog(), "live_research": False,
-            "limitations": ["Справочная библиотека; IOC reputation и поиск в интернете не выполнялись.",
-                             "Сырые evidence, внутренние адреса и секреты не передаются поисковым системам."]}
-
-
-class HuntingEnrichmentIn(BaseModel):
-    company_id: int
-    result_id: str = Field(min_length=1, max_length=120)
-    ioc: str = Field(min_length=3, max_length=256)
-    opt_in: bool = False
-
-
-@app.post("/api/threat-hunting/enrichment")
-def hunting_enrichment(payload: HuntingEnrichmentIn, user: User = Depends(get_user), db: Session = Depends(get_db)):
-    """Optional public research over one normalized IOC; never sends raw archive rows."""
-    company = resolve_company(user, db, payload.company_id)
-    from app.modules.hunting_results import analyze_result, get_result
-    from app.modules.hunting_ai import reference_catalog
-    if get_result(hunting_store(), company.id, payload.result_id) is None:
-        raise HTTPException(status_code=404, detail="Результат не найден")
-    if not payload.opt_in:
-        return {"status": "not_requested", "ioc": payload.ioc, "results": [], "disclosure": "Публичный поиск не запрошен."}
-    runtime = assistant_runtime(assistant_row(db))
-    if not runtime.get("enabled"):
-        return {"status": "not_available", "ioc": payload.ioc, "results": [], "disclosure": "AI отключен; enrichment не выполнялся."}
-    try:
-        analysis = analyze_result(hunting_store(), hunting_store() / "keys", company.id, payload.result_id)
-    except (KeyError, ValueError, OSError) as exc:
-        raise HTTPException(status_code=422, detail="Не удалось проверить evidence результата") from exc
-    allowed = {str(item.get("value")) for item in analysis.get("iocs", []) if isinstance(item, dict)}
-    if payload.ioc not in allowed:
-        raise HTTPException(status_code=422, detail="IOC отсутствует в нормализованном evidence результата")
-    from app.modules.hunting_ai import public_research
-    try:
-        result = public_research(payload.ioc, timeout=10)
-    except Exception as exc:
-        log.warning("hunting enrichment failed: %s", type(exc).__name__)
-        result = {"status": "error", "ioc": payload.ioc, "results": [], "disclosure": "Провайдер публичного поиска недоступен."}
-    result["reference_library"] = reference_catalog()
-    return result
-
-
 @app.post("/api/threat-hunting/ai-investigate")
-def hunting_ai_investigate(payload: ChatIn, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+def hunting_ai_investigate(payload: ChatIn, user: User = Depends(get_user), db: Session = Depends(get_db)) -> dict[str, str]:
     company = resolve_company(user, db, payload.company_id)
     if not payload.hunting_result_id:
         raise HTTPException(status_code=400, detail="Укажите результат Threat Hunting")
@@ -3493,24 +3771,15 @@ def hunting_ai_investigate(payload: ChatIn, user: User = Depends(get_user), db: 
     runtime = assistant_runtime(assistant_row(db))
     if not runtime["enabled"]:
         raise HTTPException(status_code=503, detail="AI-ассистент отключен в настройках")
-    from app.modules.hunting_ai import ask_hunting, audit_answer_citations
-    from app.modules.hunting_research import research_question
-    research = research_question(payload.message, opt_in=payload.public_research)
+    from app.modules.hunting_ai import ask_hunting
     try:
-        answer = ask_hunting(runtime, payload.message, analysis, research=research)
+        answer = ask_hunting(runtime, payload.message, analysis)
     except Exception as exc:
         detail = str(exc)
         if runtime.get("api_key"):
             detail = detail.replace(runtime["api_key"], "***")
         raise HTTPException(status_code=502, detail=f"AI-ассистент недоступен: {detail}") from exc
-    return {
-        "answer": answer,
-        "citation_validation": audit_answer_citations(answer, analysis),
-        "result_id": payload.hunting_result_id,
-        "ruleset": analysis["ruleset"],
-        "assessment_scope": "bounded_tenant_evidence",
-        "research": research,
-    }
+    return {"answer": answer, "result_id": payload.hunting_result_id, "ruleset": analysis["ruleset"]}
 
 
 @app.post("/api/ai-chat")
@@ -3609,49 +3878,6 @@ def hunting_store() -> Path:
     return BASE_DIR / "data" / "threat-hunting"
 
 
-@app.get("/api/threat-hunting/manual.pdf")
-def hunting_manual_pdf(user: User = Depends(get_user)):
-    """Download shared deployment and evidence-handling instructions."""
-    from io import BytesIO
-    from reportlab.lib import colors
-    from reportlab.lib.enums import TA_LEFT
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-    from reportlab.lib.units import mm
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
-
-    output = BytesIO()
-    document = SimpleDocTemplate(output, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm,
-                                 topMargin=18*mm, bottomMargin=18*mm, title="BroSec Threat Hunting · руководство по сбору")
-    styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(name="ManualTitle", parent=styles["Title"], alignment=TA_LEFT, textColor=colors.HexColor("#152c3b"), spaceAfter=8))
-    styles.add(ParagraphStyle(name="ManualSection", parent=styles["Heading2"], textColor=colors.HexColor("#176b62"), spaceBefore=12, spaceAfter=5))
-    styles.add(ParagraphStyle(name="ManualBody", parent=styles["BodyText"], leading=14, spaceAfter=6))
-    story = [Paragraph("BroSec Threat Hunting", styles["ManualTitle"]),
-             Paragraph("Руководство администратора · сбор, передача и проверка evidence", styles["Heading2"]),
-             Paragraph("Документ описывает безопасную процедуру для поддержанных профилей. Он не подтверждает полноту сбора и не включает неподтверждённые Windows candidate источники.", styles["ManualBody"])]
-    sections = [
-      ("1. Подготовка", ["Подтвердите полномочия, владельца хоста, область, срок хранения и окно работ. Проверьте свободное место, совместимость ОС/архитектуры и локальные требования EDR.", "Начните с одного некритичного хоста и минимального профиля. Сверьте collection coverage и оставьте candidate/unsupported источники выключенными."]),
-      ("2. Создание и запуск профиля", ["Создайте отдельный профиль Windows или Linux в tenant компании. Выдайте пакет из интерфейса и сохраните его manifest.", "Проверьте SHA-256 collector по manifest до запуска. Храните package в каталоге, изменяемом только администраторами/root. Не меняйте встроенный профиль и не добавляйте неизвестные CLI-флаги.", "Windows: используйте повышенную согласованную сессию; Linux: разрешённый root/sudo. Соблюдайте timeout и контролируйте нагрузку хоста."]),
-      ("3. Доставка по группе", ["Сначала проверьте ручной запуск на одном хосте. Затем запускайте маленькие утверждённые группы с лимитом параллелизма.", "Для GPO разделяйте read-only источник бинарника и индивидуальные каталоги результата по машинным учётным записям. Для Ansible ограничьте inventory, используйте SSH host key checking и закрытые каталоги на контроллере.", "Массовый запуск может повлиять на CPU, диск, сеть и загрузку ОС. Остановите волну при ошибках или деградации."]),
-      ("4. Проверка и импорт", ["Убедитесь, что collector завершился успешно, создан один оригинальный зашифрованный ZIP и зафиксирован SHA-256. Не распаковывайте и не переупаковывайте evidence.", "Передавайте ZIP по утверждённому защищённому каналу и импортируйте в правильный tenant. После импорта проверьте hostname, фактически наблюдаемые sources, terminal status и лимиты.", "Отсутствующая, пустая или усечённая таблица не доказывает отсутствия события. Сопоставляйте archive с журналом исполнения и сохранённой цепочкой хранения."]),
-      ("5. Область доказательств", ["Processes и Network являются снимками; они не заменяют исторические журналы. Лимит rows ограничивает вывод query, не гарантирует ограничение всех затрат scan.", "Linux cron/systemd/SUID источники ограничены фиксированными путями, максимальным числом файлов/строк и размером содержимого согласно каталогу.", "Windows EVTX, WMI persistence, Registry Run/RunOnce и Accounts остаются candidate до реального Windows execution acceptance. Не представляйте их как собранные.", "Модуль не выполняет полный диск-образ, память/RAM acquisition, NTDS acquisition или автоматическую ремедиацию."]),
-      ("6. Защита и хранение", ["Не передавайте внешний AI чувствительные данные без утверждённой политики API/retention. Не публикуйте расшифровочные ключи, ZIP, журналы или manifest, содержащий внутренние сведения.", "Сохраняйте резервные копии tenant-ключей и доказательств по утверждённой процедуре. Удаляйте временные копии только после сверки retention и завершения расследования."])
-    ]
-    esc = lambda value: html.escape(str(value))
-    for heading, paragraphs in sections:
-        story.append(Paragraph(esc(heading), styles["ManualSection"]))
-        story.extend(Paragraph(esc(text), styles["ManualBody"]) for text in paragraphs)
-    story.extend([Spacer(1, 5), Paragraph("Быстрая контрольная проверка", styles["ManualSection"])])
-    rows = [["Этап", "Условие продолжения"], ["До запуска", "Разрешение · scope · место · совместимый хост"], ["До передачи", "SHA-256 совпал · ACL проверен · один результат"], ["После импорта", "Tenant · host · источники · статус · усечение"], ["До вывода", "Проверены исходные строки и альтернативные объяснения"]]
-    table = Table([[Paragraph(esc(cell), styles["BodyText"]) for cell in row] for row in rows], colWidths=[45*mm, 128*mm], repeatRows=1)
-    table.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), colors.HexColor("#e8f0ef")), ("GRID", (0,0), (-1,-1), 0.35, colors.HexColor("#c7d2d3")), ("VALIGN", (0,0), (-1,-1), "TOP"), ("LEFTPADDING", (0,0), (-1,-1), 6), ("RIGHTPADDING", (0,0), (-1,-1), 6), ("TOPPADDING", (0,0), (-1,-1), 6), ("BOTTOMPADDING", (0,0), (-1,-1), 6)]))
-    story.append(table)
-    document.build(story)
-    return Response(output.getvalue(), media_type="application/pdf",
-                    headers={"Content-Disposition": 'attachment; filename="brosec-threat-hunting-collection-guide.pdf"', "Cache-Control": "no-store"})
-
-
 @app.get("/api/threat-hunting/catalog")
 def hunting_catalog(user: User = Depends(get_user)):
     from app.modules.hunting_runtime import capabilities
@@ -3667,15 +3893,7 @@ def hunting_catalog(user: User = Depends(get_user)):
 @app.get("/api/threat-hunting/manual")
 def hunting_manual(user: User = Depends(get_user)):
     from app.modules.hunting_manual import manual
-    data = manual()
-    lines = [data.get("title", "BroSec Threat Hunting"), "", data.get("warning", "")]
-    for section in data.get("sections", []):
-        lines.extend(["", section.get("title", "")])
-        for key in ("steps", "items", "rules", "prompts"):
-            for item in section.get(key, []):
-                lines.append("- " + (item if isinstance(item, str) else f"{item.get('id', '')}: {item.get('purpose', '')}"))
-    data["content"] = "\n".join(lines)
-    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+    return JSONResponse(manual(), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/threat-hunting/profiles")
@@ -3697,8 +3915,22 @@ def hunting_create(payload: HuntingProfileIn, user: User = Depends(get_user), db
     return row
 
 
+@app.delete("/api/threat-hunting/profiles/{profile_id}")
+def hunting_delete(profile_id: str, company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)):
+    company = resolve_company(user, db, company_id)
+    try:
+        deleted = hunting_profiles.delete_profile(hunting_store(), company.id, profile_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Профиль не найден")
+    write_audit(db, user, "hunting_profile_delete", f"profile={profile_id}", company.id)
+    db.commit()
+    return {"deleted": True, "id": profile_id}
+
+
 def hunting_external_worker_enabled() -> bool:
-    return __import__("os").getenv("HUNTING_EXTERNAL_WORKER", "0").strip().lower() in {"1", "true", "yes", "on"}
+    return os.getenv("HUNTING_EXTERNAL_WORKER", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
 @app.post("/api/threat-hunting/import")
@@ -3710,8 +3942,6 @@ def hunting_import(company_id: int = Form(...), file: UploadFile = File(...), us
     task_hint = None
     try:
         import tempfile
-        import os
-        hunting_store().mkdir(parents=True, exist_ok=True, mode=0o700)
         temp_upload = None
         with tempfile.NamedTemporaryFile(prefix='.hunting-upload-', suffix='.zip', dir=hunting_store(), delete=False) as upload_stream:
             temp_upload = Path(upload_stream.name)
@@ -3782,7 +4012,7 @@ def hunting_import(company_id: int = Form(...), file: UploadFile = File(...), us
             from app.modules.hunting_pipeline import queue_job
             pipeline_job = queue_job(hunting_store(), company.id, pipeline_job['id'])
         else:
-            __import__("threading").Thread(target=process_job, args=(pipeline_job['id'], stored['id'], company.id), daemon=True).start()
+            threading.Thread(target=process_job, args=(pipeline_job['id'], stored['id'], company.id), daemon=True).start()
         write_audit(db, user, "hunting_import_saved", f"id={stored['id']}; sha256={summary['sha256']}; rows={summary['total_rows']}; job={pipeline_job['id']}", company.id)
         db.commit()
         return JSONResponse({**summary, "import_id": stored['id'], "pipeline_job_id": pipeline_job['id'], "pipeline": pipeline_job, "duplicate": stored['duplicate']}, headers={"Cache-Control": "no-store"})
@@ -3876,23 +4106,6 @@ def hunting_history(company_id: int, offset: int = 0, limit: int = 20, user: Use
         result = history(hunting_store(), company.id, offset, limit)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return JSONResponse(result, headers={"Cache-Control": "no-store"})
-
-
-@app.delete("/api/threat-hunting/results/{result_id}")
-def hunting_result_delete(result_id: str, company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)):
-    from app.modules.hunting_results import delete_result, ResultInUseError
-    company = resolve_company(user, db, company_id)
-    try:
-        result = delete_result(hunting_store(), company.id, result_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail="Результат не найден") from exc
-    except ResultInUseError as exc:
-        raise HTTPException(status_code=409, detail="Результат используется активным заданием") from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail="Недопустимый путь хранения результата") from exc
-    write_audit(db, user, 'hunting_result_delete', f"id={result_id}", company.id)
-    db.commit()
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
@@ -4126,13 +4339,19 @@ def hunting_forensic_result(result_id: str, company_id: int, user: User = Depend
     jobs = list_jobs(hunting_store(), company.id, limit=500)['items']
     job = next((x for x in jobs if x.get('result_id') == result_id), None)
     timeline = events(hunting_store(), company.id, job['id']) if job else []
-    # Evidence projections are captured during the verified archive pass; avoid
-    # decrypting/re-parsing the same archive once per finding.
-    evidence = analysis.get('findings', [])
+    findings = analysis.get('findings', [])[:200]
+    from app.modules.hunting_results import read_selected
+    try:
+        selected = read_selected(hunting_store(), hunting_store() / 'keys', company.id, result_id, [(finding['source'], finding['row_offset']) for finding in findings])
+    except (KeyError, ValueError, OSError):
+        selected = {}
+    evidence = []
+    for finding in findings:
+        row = selected.get((finding['source'], finding['row_offset']))
+        evidence.append({**finding, 'evidence': row} if row is not None else {**finding, 'evidence': None, 'evidence_error': 'Строка evidence недоступна'})
     reviews = finding_reviews(hunting_store(), company.id, result_id)
     review_map = {item['finding_key']: item for item in reviews}
     evidence = [{**finding, 'review': review_map.get('|'.join(str(finding.get(key, '')) for key in ('rule_id', 'source', 'row_number')))} for finding in evidence]
-    analysis['findings'] = evidence
     return JSONResponse({"result": item, "analysis": analysis, "findings": evidence, "reviews": reviews, "pipeline": job, "timeline": timeline}, headers={"Cache-Control": "no-store"})
 
 
@@ -4191,17 +4410,6 @@ def hunting_campaign_action(campaign_id: str, action: str, company_id: int, user
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
-@app.delete("/api/threat-hunting/profiles/{profile_id}")
-def hunting_profile_delete(profile_id: str, company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)):
-    company = resolve_company(user, db, company_id)
-    deleted = hunting_profiles.delete_profile(hunting_store(), company.id, profile_id)
-    if not deleted:
-        raise HTTPException(status_code=404, detail="Профиль не найден")
-    write_audit(db, user, "hunting_profile_delete", f"profile={profile_id}", company.id)
-    db.commit()
-    return {"deleted": True, "id": profile_id}
-
-
 @app.post("/api/threat-hunting/profiles/{profile_id}/package")
 def hunting_package(profile_id: str, payload: HuntingBuildIn, user: User = Depends(get_user), db: Session = Depends(get_db)):
     import io
@@ -4210,7 +4418,7 @@ def hunting_package(profile_id: str, payload: HuntingBuildIn, user: User = Depen
     from app.modules.hunting_packager import build_package
     from app.modules.hunting_runtime import trusted_tools
     company = resolve_company(user, db, payload.company_id)
-    row = hunting_profiles.get_profile(hunting_store(), company.id, profile_id, include_deleted=bool(payload.campaign_id))
+    row = hunting_profiles.get_profile(hunting_store(), company.id, profile_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Профиль не найден")
     try:
@@ -4222,8 +4430,6 @@ def hunting_package(profile_id: str, payload: HuntingBuildIn, user: User = Depen
         campaign = get_campaign(hunting_store(), company.id, payload.campaign_id)
         if campaign is None:
             raise HTTPException(status_code=404, detail="Кампания не найдена")
-        if campaign['profile_id'] != profile_id:
-            raise HTTPException(status_code=409, detail="Профиль не соответствует кампании")
         row = {**row, 'campaign_id': payload.campaign_id}
     try:
         data, manifest = build_package(row, hunting_store() / "keys", engine, target, engine_hash, target_hash)
@@ -4263,76 +4469,6 @@ def hunting_compile(profile_id: str, payload: HuntingConfigIn, user: User = Depe
     return JSONResponse({"config": json.loads(data), "config_text": data.decode("utf-8"), "manifest": manifest}, headers={"Cache-Control": "no-store"})
 
 
-@app.get("/api/threat-hunting/profiles/{profile_id}/guide.pdf")
-def hunting_profile_guide(profile_id: str, company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)):
-    """Render an operator PDF from the tenant-scoped saved artifact contract."""
-    import html
-    from io import BytesIO
-    from reportlab.lib import colors
-    from reportlab.lib.enums import TA_LEFT
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-    from reportlab.lib.units import mm
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
-
-    company = resolve_company(user, db, company_id)
-    profile = hunting_profiles.get_profile(hunting_store(), company.id, profile_id)
-    if profile is None:
-        raise HTTPException(status_code=404, detail="Профиль не найден")
-
-    catalog = {item["id"]: item for item in hunting_profiles.CATALOG}
-    artifacts = [catalog[item] for item in profile["artifacts"] if item in catalog]
-    if len(artifacts) != len(profile["artifacts"]):
-        raise HTTPException(status_code=409, detail="Профиль содержит неизвестный источник")
-    output = BytesIO()
-    document = SimpleDocTemplate(output, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm,
-                                 topMargin=18*mm, bottomMargin=18*mm, title="BroSec Threat Hunting · инструкция")
-    styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(name="BroSecTitle", parent=styles["Title"], alignment=TA_LEFT, textColor=colors.HexColor("#152c3b"), spaceAfter=8))
-    styles.add(ParagraphStyle(name="BroSecSection", parent=styles["Heading2"], textColor=colors.HexColor("#176b62"), spaceBefore=10, spaceAfter=5))
-    styles.add(ParagraphStyle(name="BroSecBody", parent=styles["BodyText"], leading=14, spaceAfter=5))
-    esc = lambda value: html.escape(str(value)).replace("\n", "<br/>")
-    story = [Paragraph("BroSec Threat Hunting", styles["BroSecTitle"]),
-             Paragraph("Инструкция по сбору артефактов · версия профиля", styles["Heading2"]),
-             Paragraph(f"Профиль: <b>{esc(profile['name'])}</b> · ОС: <b>{esc(profile['platform'])}</b>", styles["BroSecBody"]),
-             Paragraph(f"Источников: {len(artifacts)} · timeout: {profile['timeout_seconds']} секунд · лимит результата профиля: до 90 000 строк по контракту", styles["BroSecBody"]),
-             Paragraph("Перед началом", styles["BroSecSection"]),
-             Paragraph("Получите разрешение владельца хоста, согласуйте окно, объём данных, привилегии, хранение и канал передачи. Сначала выполните пилот на одном некритичном узле. Не отключайте EDR и не запускайте неподтверждённые candidate-источники.", styles["BroSecBody"]),
-             Paragraph("Порядок выполнения", styles["BroSecSection"])]
-    steps = [
-        "Скачайте ZIP именно этого tenant-профиля из авторизованного интерфейса. Сохраните manifest.json и зафиксируйте SHA-256 из доверенного канала.",
-        "Распакуйте пакет в каталог, где изменение разрешено только администраторам или root. Проверьте SHA-256 исполняемого файла по manifest до запуска.",
-        "Windows: запустите пакет в согласованной административной сессии. Linux: используйте совместимый Linux-пакет и утверждённый sudo/root-доступ. Встроенный collector запускается без дополнительных CLI-флагов.",
-        "Защитите каталог результата ACL/правами доступа. Не помещайте пароль, приватный ключ или секреты в скрипт, командную строку или общий каталог.",
-        "Убедитесь в успешном коде завершения, наличии одного зашифрованного BroSec-*.zip и сохраните его SHA-256. Передавайте оригинальный архив по утверждённому каналу и импортируйте его в правильную компанию.",
-        "После импорта сравните host, перечень источников, статусы завершения, лимиты/усечение и ошибки. Не трактуйте отсутствующий или пустой источник как доказательство отсутствия активности."
-    ]
-    story.extend(Paragraph(f"{index}. {esc(text)}", styles["BroSecBody"]) for index, text in enumerate(steps, 1))
-    story.append(Paragraph("Источники профиля", styles["BroSecSection"]))
-    rows = [[Paragraph("Артефакт", styles["BodyText"]), Paragraph("Источник / статус", styles["BodyText"]), Paragraph("Область и ограничения", styles["BodyText"])]]
-    for item in artifacts:
-        status = item["status"]
-        rows.append([Paragraph(esc(item["title"]), styles["BodyText"]),
-                     Paragraph(f"{esc(item.get('source', item['id']))}<br/>{esc(status)}", styles["BodyText"]),
-                     Paragraph(esc(item["note"]), styles["BodyText"])])
-    table = Table(rows, colWidths=[38*mm, 37*mm, 98*mm], repeatRows=1, hAlign="LEFT")
-    table.setStyle(TableStyle([
-        ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#e8f0ef")),
-        ("GRID", (0,0), (-1,-1), 0.35, colors.HexColor("#c7d2d3")),
-        ("VALIGN", (0,0), (-1,-1), "TOP"),
-        ("LEFTPADDING", (0,0), (-1,-1), 6), ("RIGHTPADDING", (0,0), (-1,-1), 6),
-        ("TOPPADDING", (0,0), (-1,-1), 6), ("BOTTOMPADDING", (0,0), (-1,-1), 6),
-    ]))
-    story.append(table)
-    story.extend([Spacer(1, 8), Paragraph("Границы достоверности", styles["BroSecSection"]),
-        Paragraph("Эта инструкция описывает конфигурацию профиля, а не подтверждает успешное исполнение каждого plugin на конкретном хосте. Проверяйте полученный archive и terminal status. Snapshot процессов/сети не является историей. Ограничения по строкам не ограничивают полностью scan work, байты или время ОС. Детальный обыск диска, RAM acquisition и полный forensic image не выполняются.", styles["BroSecBody"]),
-        Paragraph(f"profile_id: {esc(profile['id'])} · company_id не включён в документ · Сформировано сервером BroSec", styles["BodyText"])])
-    document.build(story)
-    filename = f"brosec-collection-guide-{profile['platform']}-{profile['id']}.pdf"
-    return Response(output.getvalue(), media_type="application/pdf",
-                    headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"})
-
-
 @app.get("/api/threat-hunting/profiles/{profile_id}/spec")
 def hunting_spec(profile_id: str, company_id: int, user: User = Depends(get_user), db: Session = Depends(get_db)):
     company = resolve_company(user, db, company_id)
@@ -4364,10 +4500,12 @@ def generate_honeytokens(payload: HoneyIn, user: User = Depends(get_user), db: S
     return {"script": script, "title": f"Ловушки для {company.domain}"}
 
 
-# Host-only AI report exports use the same authorization dependencies as investigation.
-from app.modules.hunting_ai_reports import register_ai_report_routes
-register_ai_report_routes(app, get_user=get_user, get_db=get_db, resolve_company=resolve_company,
-                          hunting_store=hunting_store, write_audit=write_audit)
 
-from app.modules.external_analysis_routes import register_external_analysis_routes
-register_external_analysis_routes(app, get_user=get_user, get_db=get_db, resolve_company=resolve_company, hunting_store=hunting_store, write_audit=write_audit)
+
+
+
+
+
+
+
+

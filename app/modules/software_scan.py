@@ -202,9 +202,33 @@ def run_remote(
             "stdout": "",
             "stderr": "",
             "fingerprint": "",
-            "error": _redact(str(exc), [password]),
+            "error": _localize_remote_error(_redact(str(exc), [password]), mode),
         }
 
+
+def _localize_remote_error(message: str, transport: str = "winrm") -> str:
+    """Normalize common remote Windows errors before they reach the UI."""
+    text = (message or "").strip()
+    low = text.lower()
+    if "the specified credentials were rejected by the server" in low or "credentials were rejected" in low:
+        return "Указанные учётные данные отклонены сервером (ошибка проверки подлинности WinRM/RPC)."
+    if "access is denied" in low or "logon failure" in low:
+        return "Сервер отклонил вход: проверьте учётную запись, пароль и права удалённого управления."
+    if any(value in low for value in ("connection refused", "timed out", "timeout", "no route to host", "winrm cannot complete the operation")):
+        return "WinRM недоступен по сети: проверьте порт 5985/5986, службу WinRM и правила брандмауэра."
+    return text
+
+def _localize_remote_error(message: str, transport: str = "winrm") -> str:
+    """Normalize common remote Windows errors before they reach the UI."""
+    text = (message or "").strip()
+    low = text.lower()
+    if "the specified credentials were rejected by the server" in low or "credentials were rejected" in low:
+        return "Указанные учётные данные отклонены сервером (ошибка проверки подлинности WinRM/RPC)."
+    if "access is denied" in low or "logon failure" in low:
+        return "Сервер отклонил вход: проверьте учётную запись, пароль и права удалённого управления."
+    if any(value in low for value in ("connection refused", "timed out", "timeout", "no route to host", "winrm cannot complete the operation")):
+        return "WinRM недоступен по сети: проверьте порт 5985/5986, службу WinRM и правила брандмауэра."
+    return text
 
 def _decode_output(raw: bytes) -> str:
     if not raw:
@@ -241,7 +265,7 @@ def _run_winrm(host: str, port: int, username: str, password: str, script: str, 
     script = "$OutputEncoding = [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n" + script
     encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
     if len(encoded) > 6000:
-        remote_b64 = "C:/Windows/Temp/adguard-".replace("/", chr(92)) + os.urandom(16).hex() + ".b64"
+        remote_b64 = r"C:\Windows\Temp\adguard-run.b64"
         session.run_cmd("cmd", ["/c", "del", "/q", remote_b64])
         for offset in range(0, len(encoded), 1400):
             part = encoded[offset : offset + 1400]
@@ -249,11 +273,9 @@ def _run_winrm(host: str, port: int, username: str, password: str, script: str, 
         script = (
             "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n"
             "$OutputEncoding = [Text.Encoding]::UTF8\n"
-            "try {\n"
-            f"$enc = (Get-Content -Raw '{remote_b64}') -replace '\\s',''\n"
+            "$enc = (Get-Content -Raw 'C:\\Windows\\Temp\\adguard-run.b64') -replace '\\s',''\n"
             "$body = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($enc))\n"
             "Invoke-Expression $body\n"
-            f"}} finally {{ Remove-Item -LiteralPath '{remote_b64}' -Force -ErrorAction SilentlyContinue }}\n"
         )
     result = session.run_ps(script)
     stdout = _decode_output(result.std_out or b"")
@@ -264,7 +286,7 @@ def _run_winrm(host: str, port: int, username: str, password: str, script: str, 
         "stdout": _redact(stdout, [password]),
         "stderr": _redact(stderr, [password]),
         "fingerprint": "",
-        "error": "" if ok else f"WinRM вернул код {result.status_code}",
+        "error": "" if ok else _localize_remote_error(f"WinRM вернул код {result.status_code}", "winrm"),
     }
 
 
@@ -310,7 +332,7 @@ def _run_ssh(host: str, port: int, username: str, password: str, script: str, ti
         "stdout": _redact(out, [password]),
         "stderr": _redact(err, [password]),
         "fingerprint": policy.fingerprint,
-        "error": "" if ok else f"SSH вернул код {code}",
+        "error": "" if ok else _localize_remote_error(f"SSH вернул код {code}", "ssh"),
     }
 
 
@@ -763,19 +785,14 @@ Write-Output 'COUNT_DONE'
 _DNS_ZONE_PS = r"""
 $ErrorActionPreference = 'Continue'
 try { Import-Module DnsServer -ErrorAction Stop } catch { Write-Output 'DNS_FAIL'; Write-Output 'DNS_DONE'; exit }
-try {
-  $zones = @(Get-DnsServerZone -ErrorAction Stop | Where-Object { -not $_.IsAutoCreated } | Select-Object -First 41)
-  if ($zones.Count -gt 40) { Write-Output 'DNS_TRUNCATED' }
-  $zones = @($zones | Select-Object -First 40)
-  Write-Output 'DNS_ZONES_OK'
-} catch { Write-Output 'DNS_FAIL'; Write-Output 'DNS_DONE'; exit }
+$zones = @(Get-DnsServerZone -ErrorAction SilentlyContinue | Where-Object { -not $_.IsAutoCreated } | Select-Object -First 40)
 foreach ($z in $zones) {
   $name = (([string]$z.ZoneName) -replace '\|','/')
   if (-not $name -or $name.Length -gt 80) { continue }
-  $aging = '?'
+  $aging = '0'
   try {
-    $ag = Get-DnsServerZoneAging -Name $z.ZoneName -ErrorAction Stop
-    if ($null -ne $ag -and $null -ne $ag.AgingEnabled) { if ($ag.AgingEnabled) { $aging = '1' } else { $aging = '0' } }
+    $ag = Get-DnsServerZoneAging -Name $z.ZoneName -ErrorAction SilentlyContinue
+    if ($ag -and $ag.AgingEnabled) { $aging = '1' }
   } catch {}
   $dyn = (([string]$z.DynamicUpdate) -replace '\|','/')
   $xfer = (([string]$z.SecureSecondaries) -replace '\|','/')
@@ -783,8 +800,8 @@ foreach ($z in $zones) {
   $scope = (([string]$z.ReplicationScope) -replace '\|','/')
   $rev = '0'
   if ($z.IsReverseLookupZone) { $rev = '1' }
-  $signed = '?'
-  try { if ($null -ne $z.IsSigned) { if ($z.IsSigned) { $signed = '1' } else { $signed = '0' } } } catch {}
+  $signed = '0'
+  try { if ($z.IsSigned) { $signed = '1' } } catch {}
   Write-Output ('ZONE|' + $name + '|' + $type + '|' + $scope + '|' + $dyn + '|' + $xfer + '|' + $aging + '|' + $rev + '|' + $signed)
   if ($z.ZoneType -eq 'Forwarder') {
     $masters = @()
@@ -793,14 +810,13 @@ foreach ($z in $zones) {
   }
 }
 try {
-  $fw = Get-DnsServerForwarder -ErrorAction Stop
+  $fw = Get-DnsServerForwarder -ErrorAction SilentlyContinue
   $ips = @($fw.IPAddress | Select-Object -First 8 | ForEach-Object { ([string]$_) -replace '\|','/' })
-  if ($null -ne $fw) { Write-Output ('FWD|' + ($ips -join ',')) } else { Write-Output 'FWD_FAIL' }
-} catch { Write-Output 'FWD_FAIL' }
+  Write-Output ('FWD|' + ($ips -join ','))
+} catch { Write-Output 'FWD|' }
 try {
-  $sc = Get-DnsServerScavenging -ErrorAction Stop
-  $on = '?'
-  if ($null -ne $sc) { $on = '0' }
+  $sc = Get-DnsServerScavenging -ErrorAction SilentlyContinue
+  $on = '0'
   if ($sc -and $sc.ScavengingState) { $on = '1' }
   $interval = ''
   $norefresh = ''
@@ -811,7 +827,7 @@ try {
     $refresh = (([string]$sc.RefreshInterval) -replace '\|','/')
   }
   Write-Output ('SCAV|' + $on + '|' + $interval + '|' + $norefresh + '|' + $refresh)
-} catch { Write-Output 'SCAV|?|||' }
+} catch { Write-Output 'SCAV|0|||' }
 $counted = 0
 foreach ($z in $zones) {
   if ($counted -ge 4) { break }
@@ -832,9 +848,7 @@ foreach ($z in $zones) {
 }
 try {
   Import-Module ActiveDirectory -ErrorAction Stop
-  $domainObj = Get-ADDomain -Server $env:COMPUTERNAME -ErrorAction Stop
-  $domain = [string]$domainObj.DNSRoot
-  $domainDn = [string]$domainObj.DistinguishedName
+  $domain = [string](Get-ADDomain -Server $env:COMPUTERNAME).DNSRoot
   foreach ($label in @('_ldap._tcp','_kerberos._tcp','_gc._tcp')) {
     $q = $label + '.' + $domain
     $ok = '0'
@@ -884,92 +898,6 @@ try {
     }
   }
 } catch { Write-Output 'LOC_FAIL' }
-# TCP/53 only: does not test UDP, recursion, DNS answers or conditional routing.
-function Test-DnsTcp([string]$address) {
-  $parsed = $null
-  if (-not [System.Net.IPAddress]::TryParse($address, [ref]$parsed)) { return '?' }
-  $client = New-Object System.Net.Sockets.TcpClient($parsed.AddressFamily)
-  $wait = $null
-  try {
-    $wait = $client.BeginConnect($parsed, 53, $null, $null)
-    if (-not $wait.AsyncWaitHandle.WaitOne(500, $false)) { return '0' }
-    $client.EndConnect($wait)
-    return '1'
-  } catch { return '0' } finally {
-    if ($wait) { $wait.AsyncWaitHandle.Close() }
-    $client.Close()
-  }
-}
-try {
-  $localIps = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | ForEach-Object IPAddress)
-  $adapters = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.ServerAddresses } | Select-Object -First 4)
-  foreach ($a in $adapters) {
-    $pos = 0
-    foreach ($server in @($a.ServerAddresses | Select-Object -First 4)) {
-      $ip = ([string]$server).Trim()
-      $self = if ($localIps -contains $ip -or $ip -eq '127.0.0.1') { '1' } else { '0' }
-      Write-Output ('RES|' + $ip + '|' + $pos + '|' + $self + '|' + (Test-DnsTcp $ip) + '|' + $a.InterfaceIndex)
-      $pos++
-    }
-  }
-  Write-Output 'RES_OK'
-} catch { Write-Output 'RES_FAIL' }
-try {
-  $forwarderConfig = Get-DnsServerForwarder -ErrorAction Stop
-  $targets = @($forwarderConfig.IPAddress | Select-Object -First 8)
-  foreach ($server in $targets) {
-    $ip = ([string]$server).Trim()
-    if ($ip) { Write-Output ('FWDPROBE|forwarder|' + $ip + '|' + (Test-DnsTcp $ip)) }
-  }
-  # Use zone objects already read by Get-DnsServerZone, not a nonexistent cmdlet.
-  $conditionalTargets = @($zones | Where-Object { $_.ZoneType -eq 'Forwarder' } | ForEach-Object { $_.MasterServers } | ForEach-Object { [string]$_ } | Select-Object -Unique)
-  if ($conditionalTargets.Count -gt 16) { Write-Output 'FWDPROBE_LIMIT' }
-  foreach ($ip in $conditionalTargets | Select-Object -First 16) {
-    if ($ip) { Write-Output ('FWDPROBE|conditional|' + $ip + '|' + (Test-DnsTcp $ip)) }
-  }
-  Write-Output 'FWDPROBE_OK'
-} catch { Write-Output 'FWDPROBE_FAIL' }
-# Enumerate actual zone objects in standard DNS partitions, never construct zone DNs.
-try {
-  Import-Module ActiveDirectory -ErrorAction Stop
-  $rootDse = Get-ADRootDSE -Server $env:COMPUTERNAME -ErrorAction Stop
-  $domainDn = [string]$rootDse.defaultNamingContext
-  $forestDn = [string]$rootDse.rootDomainNamingContext
-  $bases = @(('CN=MicrosoftDNS,CN=System,' + $domainDn), ('CN=MicrosoftDNS,DC=DomainDnsZones,' + $domainDn), ('CN=MicrosoftDNS,DC=ForestDnsZones,' + $forestDn))
-  $checked = 0; $broad = 0; $checkedZones = 0; $errors = 0; $discovered = 0; $budget = 40
-  foreach ($base in $bases) {
-    try {
-      $zoneObjects = @(Get-ADObject -Server $env:COMPUTERNAME -SearchBase $base -SearchScope OneLevel -LDAPFilter '(objectClass=dnsZone)' -ResultSetSize 41 -ErrorAction Stop)
-      $discovered += $zoneObjects.Count
-      foreach ($zoneObject in $zoneObjects) {
-        if (($checkedZones + $errors) -ge $budget) { Write-Output 'ACL_LIMIT'; break }
-        try {
-          # DACL only, no SACL/record values/principal names.
-          $entry = New-Object System.DirectoryServices.DirectoryEntry(('LDAP://' + $env:COMPUTERNAME + '/' + $zoneObject.DistinguishedName))
-          try {
-            $entry.psbase.Options.SecurityMasks = [System.DirectoryServices.SecurityMasks]::Dacl
-            $entry.psbase.RefreshCache(@('ntSecurityDescriptor'))
-            $rules = $entry.psbase.ObjectSecurity.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
-            foreach ($ace in $rules) {
-              $checked++
-              $sid = $ace.IdentityReference.Value
-              # Everyone, Authenticated Users, Builtin Users only; not a full access check.
-              if ($sid -in @('S-1-1-0','S-1-5-11','S-1-5-32-545') -and $ace.AccessControlType -eq 'Allow' -and -not ($ace.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly)) {
-                $rights = [int]$ace.ActiveDirectoryRights
-                # WriteDacl/WriteOwner or unscoped WriteProperty; CreateChild alone is often default.
-                $danger = ($rights -band 0xC0000) -ne 0 -or (($rights -band 0x20) -ne 0 -and $ace.ObjectType -eq [guid]::Empty)
-                if ($danger) { $broad++ }
-              }
-            }
-            $checkedZones++
-          } finally { $entry.Dispose() }
-        } catch { $errors++ }
-      }
-    } catch { $errors++ }
-  }
-  $aclState = if ($checkedZones -eq 0) { 'unavailable' } elseif ($errors -gt 0 -or $discovered -gt $checkedZones -or $checkedZones -ge $budget) { 'partial' } else { 'collected' }
-  Write-Output ('ACL|' + $aclState + '|' + $checked + '|' + $broad + '|0|' + $checkedZones + '|' + $errors)
-} catch { Write-Output 'ACL_FAIL' }
 Write-Output 'DNS_DONE'
 """
 
@@ -1010,26 +938,19 @@ if (-not (Test-Path -LiteralPath $root)) {
   $found = Get-ChildItem 'C:\Windows\SYSVOL\sysvol' -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'Policies' } | Where-Object { Test-Path $_ } | Select-Object -First 1
   if ($found) { $root = $found }
 }
-try {
-  $allPolicies = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction Stop)
-  Write-Output 'GPO_ROOT_OK'
-} catch { Write-Output 'GPO_FAIL'; Write-Output 'GPO_DONE'; exit }
-if ($allPolicies.Count -gt 20) { Write-Output 'GPO_LIMIT' }
-$safeNumeric = @('MinimumPasswordLength','PasswordHistorySize','MaximumPasswordAge','ClearTextPassword')
 $secret = '(?i)password|cpassword|pwd|passwd|secret'
 $emitted = 0
-$allPolicies | Select-Object -First 80 | ForEach-Object {
+Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Select-Object -First 80 | ForEach-Object {
   $guid = $_.Name
   $inf = Join-Path $_.FullName 'Machine\Microsoft\Windows NT\SecEdit\GptTmpl.inf'
   if (-not (Test-Path -LiteralPath $inf)) { return }
-  try { $infLines = @(Get-Content -LiteralPath $inf -ErrorAction Stop); Write-Output ('GPO_INF_OK|' + $guid) } catch { Write-Output ('GPO_ERROR|INF|' + $guid); return }
-  foreach ($line in $infLines) {
-    if ($emitted -ge 2500) { Write-Output 'GPO_LIMIT'; break }
+  foreach ($line in (Get-Content -LiteralPath $inf -ErrorAction SilentlyContinue)) {
+    if ($emitted -ge 2500) { break }
     if ($line -match '^[;#\[]' -or $line -notmatch '=') { continue }
     $pair = $line.Split('=', 2)
     $key = $pair[0].Trim()
     $val = $pair[1].Trim()
-    if (($key -match $secret -and -not ($safeNumeric -contains $key -and $val -match '^\d+$')) -or $val -match $secret) { $val = '[скрыто]' }
+    if ($key -match $secret -or $val -match $secret) { $val = '[скрыто]' }
     if ($key.Length -gt 80 -or $key.Length -eq 0) { continue }
     if ($val.Length -gt 60) { $val = $val.Substring(0, 60) }
     Write-Output ('INF|' + $guid + '|' + ($key -replace '\|','/') + '|' + ($val -replace '\|','/'))
@@ -1037,14 +958,14 @@ $allPolicies | Select-Object -First 80 | ForEach-Object {
   }
 }
 $polSeen = 0
-$allPolicies | Select-Object -First 20 | ForEach-Object {
+Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Select-Object -First 20 | ForEach-Object {
   if ($polSeen -ge 400) { return }
   $guid = $_.Name
   foreach ($hive in @('Machine','User')) {
     $pol = Join-Path $_.FullName ($hive + '\Registry.pol')
     if (-not (Test-Path -LiteralPath $pol)) { continue }
-    try { $bytes = [System.IO.File]::ReadAllBytes($pol); Write-Output ('GPO_POL_READ|' + $guid + '|' + $hive) } catch { Write-Output ('GPO_ERROR|POL|' + $guid + '|' + $hive); continue }
-    if ($bytes.Length -lt 8 -or [BitConverter]::ToUInt32($bytes,0) -ne 0x67655250 -or [BitConverter]::ToUInt32($bytes,4) -ne 1) { Write-Output ('GPO_ERROR|HEADER|' + $guid + '|' + $hive); continue }
+    try { $bytes = [System.IO.File]::ReadAllBytes($pol) } catch { continue }
+    if ($bytes.Length -lt 8 -or $bytes[0] -ne 0x50 -or $bytes[1] -ne 0x52) { continue }
     $offset = 8
     $taken = 0
     while ($offset -lt ($bytes.Length - 1) -and $taken -lt 20 -and $polSeen -lt 400) {
@@ -1079,35 +1000,16 @@ $allPolicies | Select-Object -First 20 | ForEach-Object {
         $offset += $size
       }
       if ($offset + 1 -lt $bytes.Length -and $bytes[$offset] -eq 0x5D) { $offset += 2 }
-      $label = (($hive + '\' + $key + '\' + $name) -replace '\|','/')
-      if ($label.Length -gt 90) { $label = $hive + '\...\' + $label.Substring($label.Length - 75) }
+      $label = (($key + '\' + $name) -replace '\|','/')
+      if ($label.Length -gt 90) { $label = $label.Substring($label.Length - 90) }
       if ($label -match $secret -or $data -match $secret) { $data = '[скрыто]' }
       if ($data.Length -gt 40) { $data = $data.Substring(0, 40) }
       Write-Output ('REG|' + $guid + '|' + $label + '|' + ($data -replace '\|','/'))
       $taken++
       $polSeen++
     }
-    if ($offset -lt ($bytes.Length - 1)) { Write-Output 'GPO_LIMIT' }
   }
 }
-# Read local DC explicitly: serverless ADSI can fail in a WinRM network logon.
-try {
-  Import-Module ActiveDirectory -ErrorAction Stop
-  $rd = Get-ADRootDSE -Server $env:COMPUTERNAME -ErrorAction Stop
-  $domainDn = [string]$rd.defaultNamingContext
-  $results = @(Get-ADObject -Server $env:COMPUTERNAME -SearchBase $domainDn -SearchScope Subtree -LDAPFilter '(|(objectClass=domainDNS)(objectClass=organizationalUnit))' -Properties gPLink,gPOptions -ResultSetSize 501 -ErrorAction Stop)
-  $count = 0
-  foreach ($item in $results) {
-    if ($count -ge 500) { Write-Output 'GPO_LINK_LIMIT'; break }
-    $dn = [string]$item.DistinguishedName
-    $link = [string]$item.gPLink
-    $options = if ($null -ne $item.gPOptions) { [string]$item.gPOptions } else { '0' }
-    $json = @{dn=$dn;links=$link;options=$options} | ConvertTo-Json -Compress
-    Write-Output ('GPO_SCOPE|' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
-    $count++
-  }
-  if ($count -gt 0) { Write-Output 'GPO_LINK_OK' } else { Write-Output 'GPO_LINK_FAIL' }
-} catch { Write-Output 'GPO_LINK_FAIL' }
 Write-Output 'GPO_DONE'
 """
 
@@ -1161,7 +1063,7 @@ def controller_extra(connection: dict[str, Any], hosts: list[str], with_counts: 
         )
         item: dict[str, Any] = {"host": checked, "ok": "DC_DONE" in (remote.get("stdout") or "")}
         if not item["ok"]:
-            item["detail"] = (remote.get("error") or remote.get("stderr") or "контроллер не ответил")[:180]
+            item["detail"] = _localize_remote_error((remote.get("error") or remote.get("stderr") or "контроллер не ответил")[:180], connection.get("transport", "winrm"))
             rows.append(item)
             continue
         for line in remote["stdout"].splitlines():
@@ -1267,43 +1169,6 @@ def _repl_state(hours: str, code: str, fails: str) -> str:
     return "норма"
 
 
-def _dns_advanced_assessment(acl: dict[str, Any] | None, resolvers: list[dict[str, Any]], forwarders: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Evidence of candidate ACEs / TCP failure, not effective permissions or DNS failure."""
-    findings: list[dict[str, Any]] = []
-    if isinstance(acl, dict) and acl.get("state") in {"collected", "partial"} and (acl.get("broad_write_principals") or 0) > 0:
-        findings.append({"code": "adidns_broad_write", "severity": "medium", "title": "ACL DNS требует проверки широких прав",
-            "detail": "Обнаружены Allow ACE для Everyone, Authenticated Users или Builtin Users с WriteDacl/WriteOwner либо неограниченным WriteProperty. Deny, группы и effective access не вычислялись; CreateChild сам по себе не считается риском.", "evidence": acl})
-    for row in resolvers:
-        if row.get("reachable") is False:
-            findings.append({"code": "dns_resolver_unreachable", "severity": "medium", "title": "TCP/53 резолвера не ответил за 500 мс",
-                "detail": "UDP/53 и фактический DNS-ответ не проверены. Таймаут TCP не доказывает отказ DNS. Порядок self/peer не оценивается как DNS island.", "evidence": row})
-    for row in forwarders:
-        if row.get("reachable") is False:
-            findings.append({"code": "dns_conditional_forwarder_unreachable" if row.get("kind") == "conditional" else "dns_forwarder_unreachable", "severity": "medium", "title": "TCP/53 сервера пересылки не ответил за 500 мс",
-                "detail": "Только TCP-доступность, не DNS health. UDP, рекурсия, ответы и conditional routing не проверены.", "evidence": row})
-    return findings
-
-
-def _dns_zone_assessment(zones: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Configuration findings, not an exploit test or a complete DNS security verdict."""
-    findings = []
-    for row in zones[:40]:
-        name = str(row.get("name") or "")[:80]
-        dynamic = str(row.get("dynamic") or "").strip().lower()
-        transfer = str(row.get("transfer") or "").strip().lower()
-        if dynamic == "nonsecureandsecure":
-            findings.append({"zone": name, "code": "dns_nonsecure_updates", "severity": "high",
-                "title": "Разрешены незащищённые динамические обновления",
-                "evidence": {"DynamicUpdate": row.get("dynamic")},
-                "detail": "Конфигурация допускает обновления без защищённой аутентификации. Проверьте необходимость и перейдите на Secure, если тип зоны позволяет; запись тестовых данных не выполнялась."})
-        if transfer in {"transferanyserver", "nosecurity", "any"}:
-            findings.append({"zone": name, "code": "dns_open_transfer", "severity": "high",
-                "title": "Передача зоны разрешена любому серверу",
-                "evidence": {"SecureSecondaries": row.get("transfer")},
-                "detail": "Настройка допускает широкий круг получателей AXFR. Ограничьте вторичными серверами; реальная передача и сетевые ACL не проверялись."})
-    return findings
-
-
 def dns_zones(connection: dict[str, Any]) -> dict[str, Any]:
     """Свойства зон, состав по типам записей и служебные SRV. Имена записей не сохраняются."""
     remote = run_remote(
@@ -1317,20 +1182,16 @@ def dns_zones(connection: dict[str, Any]) -> dict[str, Any]:
         timeout=110,
     )
     stdout = remote.get("stdout") or ""
-    markers = set(stdout.splitlines())
-    if "DNS_DONE" not in markers or "DNS_FAIL" in markers or "DNS_ZONES_OK" not in markers:
-        return {"ok": False, "zones": [], "locator": [], "wildcard": None, "assessment": [], "collection_state": "unavailable", "message": (remote.get("error") or remote.get("stderr") or "DNS-сервер не ответил")[:180]}
+    if "DNS_DONE" not in stdout:
+        return {"ok": False, "zones": [], "locator": [], "wildcard": False, "message": (remote.get("error") or remote.get("stderr") or "DNS-сервер не ответил")[:180]}
     zones = []
     composition: dict[str, dict[str, int]] = {}
     locator = []
     forwarders: list[str] = []
     conditional: list[dict[str, str]] = []
     stale: list[dict[str, str]] = []
-    resolvers: list[dict[str, Any]] = []
-    forwarder_probes: list[dict[str, Any]] = []
-    acl: dict[str, Any] | None = None
-    scavenging = {"enabled": None, "interval": "", "no_refresh": "", "refresh": ""}
-    wildcard = None
+    scavenging = {"enabled": False, "interval": "", "no_refresh": "", "refresh": ""}
+    wildcard = False
     for line in stdout.splitlines():
         if line.startswith("ZONE|"):
             parts = line.split("|")
@@ -1342,9 +1203,9 @@ def dns_zones(connection: dict[str, Any]) -> dict[str, Any]:
                 "scope": parts[3],
                 "dynamic": parts[4],
                 "transfer": parts[5],
-                "aging": {"1": True, "0": False}.get(parts[6]),
+                "aging": parts[6] == "1",
                 "reverse": parts[7] == "1",
-                "signed": {"1": True, "0": False}.get(parts[8]) if len(parts) > 8 else None,
+                "signed": len(parts) > 8 and parts[8] == "1",
             })
         elif line.startswith("STAT|"):
             parts = line.split("|", 2)
@@ -1365,22 +1226,6 @@ def dns_zones(connection: dict[str, Any]) -> dict[str, Any]:
             parts = line.split("|")
             if len(parts) >= 3:
                 locator.append({"name": parts[1], "ok": parts[2] == "1"})
-        elif line.startswith("RES|"):
-            parts = line.split("|")
-            if len(parts) >= 5 and len(resolvers) < 48:
-                resolvers.append({"server": parts[1][:48], "position": int(parts[2]) if parts[2].isdigit() else None, "is_self": {"1": True, "0": False}.get(parts[3]), "reachable": {"1": True, "0": False}.get(parts[4]), "interface_index": parts[5][:16] if len(parts) > 5 else None})
-        elif line.startswith("FWDPROBE|"):
-            parts = line.split("|")
-            if len(parts) >= 4 and len(forwarder_probes) < 24:
-                forwarder_probes.append({"kind": parts[1][:16], "server": parts[2][:48], "reachable": {"1": True, "0": False}.get(parts[3])})
-            elif len(parts) >= 3 and len(forwarder_probes) < 24:
-                forwarder_probes.append({"kind": "forwarder", "server": parts[1][:48], "reachable": {"1": True, "0": False}.get(parts[2])})
-        elif line.startswith("ACL|"):
-            parts = line.split("|")
-            if len(parts) >= 7:
-                acl = {"state": parts[1] or "unknown", "aces_checked": int(parts[2]) if parts[2].isdigit() else None, "broad_write_principals": int(parts[3]) if parts[3].isdigit() else None, "unresolved_aces": int(parts[4]) if parts[4].isdigit() else None, "zones_checked": int(parts[5]) if parts[5].isdigit() else None, "acl_errors": int(parts[6]) if parts[6].isdigit() else None}
-            elif len(parts) >= 5:
-                acl = {"state": "unknown", "aces_checked": int(parts[1]) if parts[1].isdigit() else None, "broad_write_principals": int(parts[2]) if parts[2].isdigit() else None, "unresolved_aces": int(parts[3]) if parts[3].isdigit() else None, "zones_checked": int(parts[4]) if parts[4].isdigit() else None}
         elif line.startswith("FWD|"):
             forwarders = [piece.strip()[:48] for piece in line.split("|", 1)[1].split(",") if piece.strip()][:8]
         elif line.startswith("CFWD|") and len(conditional) < 12:
@@ -1390,7 +1235,7 @@ def dns_zones(connection: dict[str, Any]) -> dict[str, Any]:
         elif line.startswith("SCAV|"):
             parts = line.split("|")
             scavenging = {
-                "enabled": {"1": True, "0": False}.get(parts[1]) if len(parts) > 1 else None,
+                "enabled": len(parts) > 1 and parts[1] == "1",
                 "interval": parts[2][:40] if len(parts) > 2 else "",
                 "no_refresh": parts[3][:40] if len(parts) > 3 else "",
                 "refresh": parts[4][:40] if len(parts) > 4 else "",
@@ -1399,22 +1244,8 @@ def dns_zones(connection: dict[str, Any]) -> dict[str, Any]:
             parts = line.split("|", 2)
             if len(parts) >= 3 and parts[2]:
                 stale.append({"name": parts[1][:40], "target": parts[2][:80]})
-    if acl and "ACL_LIMIT" in markers and acl.get("state") == "collected":
-        acl["state"] = "partial"
     return {
         "ok": True,
-        "collection_state": "partial" if ("DNS_TRUNCATED" in markers or "ACL_FAIL" in markers or "RES_FAIL" in markers or "FWDPROBE_FAIL" in markers or not acl or acl.get("state") != "collected" or "RES_OK" not in markers or "FWDPROBE_OK" not in markers or "ACL_LIMIT" in markers or "FWDPROBE_LIMIT" in markers) else "collected",
-        "forwarders_collected": any(line.startswith("FWD|") for line in markers),
-        "acl": acl or {"state": "unavailable", "message": "ADIDNS ACL не получен"},
-        "resolver_state": "unavailable" if "RES_OK" not in markers else "collected",
-        "forwarder_probe_state": "unavailable" if "FWDPROBE_OK" not in markers else "partial" if "FWDPROBE_LIMIT" in markers else "collected",
-        "probe_method": "TCP/53, 500ms, local DNS host; IPv4 resolvers only",
-        "resolvers": resolvers,
-        "forwarder_probes": forwarder_probes,
-        "advanced_assessment": _dns_advanced_assessment(acl, resolvers, forwarder_probes),
-        "zone_limit": 40,
-        "assessment": _dns_zone_assessment(zones),
-        "limitations": ["Проверены свойства не более 40 зон одного DNS-сервера, не всех серверов леса.", "ACL анализирует до 40 zone objects стандартных DNS-разделов AD; корни контейнеров и record ACL не проверены, имена principals не сохраняются. Нулевой результат при ошибках чтения не считается чистым ACL.", "DNSSEC не обязателен для каждой внутренней зоны; отсутствие подписи само по себе не доказывает уязвимость."],
         "zones": zones,
         "composition": composition,
         "locator": locator,
@@ -1475,18 +1306,18 @@ _BASELINE = {
     "PasswordHistorySize": (24, "gte", "не меньше 24"),
     "ClearTextPassword": (0, "eq", "выключено"),
     "NoLMHash": (1, "eq", "включено"),
-    "LmCompatibilityLevel": (5, "eq", "5: отклонять LM и NTLM"),
+    "LmCompatibilityLevel": (5, "gte", "не ниже 5"),
     "LDAPServerIntegrity": (2, "eq", "требовать подпись"),
     "LDAPClientIntegrity": (1, "gte", "не ниже 1"),
     "RequireSecuritySignature": (1, "eq", "включено"),
     "EnableLUA": (1, "eq", "включено"),
-    "LsaCfgFlags": (1, "one_or_two", "1 или 2: Credential Guard включён"),
-    "RunAsPPL": (1, "one_or_two", "1 или 2: защита LSA включена"),
+    "LsaCfgFlags": (1, "gte", "не ниже 1"),
+    "RunAsPPL": (1, "eq", "включено"),
     "AllowInsecureGuestAuth": (0, "eq", "выключено"),
     "EnableMulticast": (0, "eq", "выключено"),
     "RestrictAnonymous": (1, "gte", "не ниже 1"),
     "RestrictAnonymousSAM": (1, "eq", "включено"),
-    "SupportedEncryptionTypes": (24, "aes_mask", "AES128/AES256 (бит 0x08 или 0x10)"),
+    "SupportedEncryptionTypes": (8, "gte", "есть AES"),
     "KdcEnableFast": (1, "gte", "не ниже 1"),
 }
 
@@ -1494,111 +1325,6 @@ _BASELINE = {
 def _friendly(key: str) -> str:
     tail = key.replace("/", "\\").split("\\")[-1]
     return _FRIENDLY.get(tail) or _FRIENDLY.get(key) or ""
-
-
-_GPO_SAFE_NUMERIC = {"MinimumPasswordLength", "PasswordHistorySize", "MaximumPasswordAge", "ClearTextPassword"}
-
-
-def _gpo_numeric_baseline(number: int, expected: int, mode: str) -> bool:
-    if number < 0:
-        return False
-    if mode == "aes_mask":
-        return bool(number & 0x18)
-    if mode == "one_or_two":
-        return number in (1, 2)
-    return number >= expected if mode == "gte" else number == expected
-
-
-def _gpo_inherited_links(scopes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Structural link eligibility only; no resultant setting or filtering claims."""
-    def components(dn: str) -> list[str]:
-        # An escaped comma (odd backslash run) is part of an RDN.
-        result, start, slashes = [], 0, 0
-        for index, ch in enumerate(dn):
-            if ch == "," and slashes % 2 == 0:
-                result.append(dn[start:index].strip())
-                start = index + 1
-            slashes = slashes + 1 if ch == "\\" else 0
-        result.append(dn[start:].strip())
-        return result
-    lookup = {tuple(x.casefold() for x in components(row["dn"])): row for row in scopes}
-    for scope in scopes:
-        parts = components(scope["dn"])
-        chain, missing = [], []
-        for index in range(len(parts)):
-            suffix = parts[index:]
-            if not suffix[0].lower().startswith(("ou=", "dc=")):
-                continue
-            # A domain starts at the first DC component, not at each DC suffix.
-            if index > 0 and suffix[0].lower().startswith("dc=") and parts[index-1].lower().startswith("dc="):
-                continue
-            parent = lookup.get(tuple(x.casefold() for x in suffix))
-            if parent is None:
-                missing.append(",".join(suffix))
-            else:
-                chain.append(parent)
-        candidates: list[dict[str, Any]] = []
-        blocked: list[dict[str, Any]] = []
-        for ancestor in reversed(chain):
-            if ancestor.get("block_inheritance"):
-                blocked.extend({**link, "blocked_at": ancestor["dn"]} for link in candidates if not link.get("enforced"))
-                candidates = [link for link in candidates if link.get("enforced")]
-            for link in ancestor.get("links", []):
-                if link.get("enabled"):
-                    candidates.append({**link, "source_dn": ancestor["dn"], "inherited": ancestor["dn"].casefold() != scope["dn"].casefold()})
-        scope["structural_inheritance"] = {
-            "state": "partial" if missing else "collected", "missing_ancestors": missing,
-            "candidate_links": candidates, "blocked_links": blocked,
-            "effective_policy_verified": False,
-        }
-    return scopes
-
-
-def _gpo_link_metadata(stdout: str, names: dict[str, str]) -> dict[str, Any]:
-    """Decode bounded domain/OU metadata, never claim resultant policy."""
-    import json
-    scopes: list[dict[str, Any]] = []
-    errors = 0
-    markers = set(stdout.splitlines())
-    pattern = re.compile(r"\[LDAP://([^;\]]+);([0-9]+)\]", re.I)
-    for line in stdout.splitlines():
-        if not line.startswith("GPO_SCOPE|"):
-            continue
-        if len(scopes) >= 500:
-            break
-        try:
-            payload = line.split("|", 1)[1]
-            if len(payload) > 100000:
-                raise ValueError("oversize scope")
-            row = json.loads(base64.b64decode(payload, validate=True).decode("utf-8"))
-            dn, raw, options = row["dn"], row["links"], int(row["options"])
-            if not isinstance(dn, str) or not dn or len(dn) > 4096 or not isinstance(raw, str) or not 0 <= options <= 0xffffffff:
-                raise ValueError("invalid scope")
-            matches = list(pattern.finditer(raw))
-            if pattern.sub("", raw).strip() or len(matches) > 100:
-                raise ValueError("malformed or excessive links")
-            links = []
-            for order, match in enumerate(matches, 1):
-                target, flags = match.group(1), int(match.group(2))
-                if flags > 3:
-                    raise ValueError("unknown link flags")
-                guid_match = re.match(r"CN=(\{[0-9a-f-]{36}\}),CN=Policies,CN=System,", target, re.I)
-                guid = guid_match.group(1) if guid_match else None
-                label = next((v for k, v in names.items() if guid and k.strip("{}").lower() == guid.strip("{}").lower()), guid or target)
-                links.append({"target_dn": target, "guid": guid, "name": label,
-                              "order": len(matches) - order + 1, "enabled": not bool(flags & 1), "enforced": bool(flags & 2)})
-            scopes.append({"dn": dn, "block_inheritance": bool(options & 1), "options": options, "links": links})
-        except (ValueError, TypeError, KeyError, UnicodeError, AttributeError):
-            errors += 1
-    complete = "GPO_LINK_OK" in markers and "GPO_LINK_FAIL" not in markers and bool(scopes)
-    state = "partial" if (scopes and (not complete or errors or "GPO_LINK_LIMIT" in markers)) else "collected" if complete else "unavailable"
-    return {"state": state, "scopes": _gpo_inherited_links(scopes), "scopes_read": len(scopes), "parse_errors": errors,
-            "limit_reached": "GPO_LINK_LIMIT" in markers,
-            "effective_policy_verified": False,
-            "limitations": ["Только domain/OU одного домена, до 500 объектов и 100 links на scope; sites и другие домены не охвачены.",
-                            "Порядок 1 — наивысший приоритет ссылки внутри scope; список кандидатов не является итоговым порядком применения GPO.",
-                            "Модель наследования исключает disabled links, сохраняет enforced через block inheritance; отсутствие родительского scope означает частичный расчёт.",
-                            "Enabled/enforced и block inheritance — метаданные AD. Security/WMI filters, GPO status, loopback, CSE и RSoP не проверены."]}
 
 
 def gpo_conflicts(connection: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
@@ -1614,8 +1340,7 @@ def gpo_conflicts(connection: dict[str, Any], names: dict[str, str]) -> dict[str
         timeout=180,
     )
     stdout = remote.get("stdout") or ""
-    markers = set(stdout.splitlines())
-    if "GPO_DONE" not in markers or "GPO_ROOT_OK" not in markers or "GPO_FAIL" in markers:
+    if "GPO_DONE" not in stdout:
         return {"ok": False, "conflicts": [], "message": (remote.get("error") or remote.get("stderr") or "SYSVOL не прочитан")[:240]}
     bucket: dict[str, dict[str, str]] = {}
     for line in stdout.splitlines():
@@ -1625,11 +1350,10 @@ def gpo_conflicts(connection: dict[str, Any], names: dict[str, str]) -> dict[str
         if len(parts) < 4:
             continue
         guid, key, value = parts[1], parts[2], parts[3]
-        if (_SECRET_KEY.search(key) and key not in _GPO_SAFE_NUMERIC) or _SECRET_KEY.search(value) or (key in _GPO_SAFE_NUMERIC and not value.isdecimal()):
+        if _SECRET_KEY.search(key) or _SECRET_KEY.search(value):
             value = "[скрыто]"
-        label = (names.get(guid) or names.get(guid.strip("{}")) or guid) + " [" + guid + "]"
-        if value != "[скрыто]":
-            bucket.setdefault(key, {})[label] = value
+        label = names.get(guid) or names.get(guid.strip("{}")) or guid
+        bucket.setdefault(key, {})[label] = value
     conflicts = []
     for key, by_gpo in bucket.items():
         if len(by_gpo) < 2 or len(set(by_gpo.values())) < 2:
@@ -1658,11 +1382,11 @@ def gpo_conflicts(connection: dict[str, Any], names: dict[str, str]) -> dict[str
                 number = int(str(value).strip())
             except ValueError:
                 continue
-            ok = _gpo_numeric_baseline(number, expect, mode)
+            ok = number >= expect if mode == "gte" else number == expect
             baseline.append({
                 "key": key[:80],
                 "title": _friendly(key) or tail,
-                "gpo": gpo,
+                "gpo": gpo[:80],
                 "value": str(number),
                 "expected": label,
                 "ok": ok,
@@ -1671,20 +1395,6 @@ def gpo_conflicts(connection: dict[str, Any], names: dict[str, str]) -> dict[str
                 break
     return {
         "ok": True,
-        "collection_state": "partial",
-        "effective_policy_verified": False,
-        "link_metadata": _gpo_link_metadata(stdout, names),
-        "collection": {
-            "root_readable": True,
-            "inf_files_read": sum(line.startswith("GPO_INF_OK|") for line in markers),
-            "registry_files_read": sum(line.startswith("GPO_POL_READ|") for line in markers),
-            "read_or_parse_errors": sum(line.startswith("GPO_ERROR|") for line in markers),
-            "limits_reached": "GPO_LIMIT" in markers,
-            "settings_compared": len(bucket),
-            "conflicts_truncated": len(conflicts) >= 30,
-            "baseline_truncated": len(baseline) >= 40,
-        },
-        "limitations": ["Сравнение сохранённых параметров, не RSoP/gpresult и не effective policy.", "INF: до 80 GPO и 2500 параметров; Registry.pol: до 20 GPO, 20 записей на файл, 400 суммарно. Парсер ограниченный.", "Не учитываются security filtering, порядок links, enforced/block inheritance, WMI и доступность расширений на целевом узле.", "ADMX/ADML, audit.csv и целостность репликации SYSVOL не проверены. Отсутствующий параметр baseline не считается безопасным.", "Имена registry-параметров могут быть сокращены коллектором; совпадение имён не доказывает одинаковый контекст."],
         "conflicts": conflicts,
         "baseline": baseline,
         "message": f"Сравнены шаблон безопасности и реестр политик. Расхождений: {len(conflicts)}. Сверка с линией: {len(baseline)}. Секреты в значения не попадают.",

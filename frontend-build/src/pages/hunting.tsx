@@ -18,6 +18,25 @@ type Tab = "overview" | "profiles" | "campaigns" | "dashboard" | "imports"
 type Section = "hq" | "investigations" | "analytics" | "collection"
 const sectionTitles: Record<Section, string> = { hq: "Штаб безопасности", investigations: "Анализ и расследования", analytics: "Аналитика и отчёты", collection: "Сбор и импорт" }
 
+function collectorGated(status?: string) {
+  return status === "candidate" || status === "candidate_no_telemetry"
+}
+
+function artifactLabel(status?: string) {
+  if (collectorGated(status)) return { text: "Пока нет в сборщике", className: "text-amber-600" }
+  if (status === "collection_supported") return { text: "В сборщике", className: "text-sky-700 dark:text-sky-300" }
+  return { text: "Доступно", className: "text-emerald-600" }
+}
+
+function ArtifactChoice({ artifact, picked, onChange }: { artifact: Artifact; picked: string[]; onChange: (next: string[]) => void }) {
+  const gated = collectorGated(artifact.status)
+  const label = artifactLabel(artifact.status)
+  return <label className={`flex gap-2 rounded-lg border p-3 text-sm ${gated ? "opacity-75" : ""}`}>
+    <input type="checkbox" disabled={gated} checked={picked.includes(artifact.id)} onChange={event => { const checked = event.target.checked; if (artifact.id === "mft_usn") { onChange(checked ? ["host", "mft_usn"] : picked.filter(id => id !== "mft_usn")); return } const next = checked ? [...picked, artifact.id] : picked.filter(id => id !== artifact.id); onChange(next.filter(id => id !== "mft_usn")) }} />
+    <span><strong>{artifact.title}</strong><span className={`ml-2 text-xs ${label.className}`}>{label.text}</span><span className="mt-1 block text-xs text-muted-foreground">{artifact.note}</span></span>
+  </label>
+}
+
 export function Hunting({ section = "hq" }: { section?: Section }) {
   const { companyId } = useApp()
   return <TenantHunting key={companyId ?? "none"} companyId={companyId} section={section} />
@@ -102,6 +121,9 @@ function TenantHunting({ companyId, section }: { companyId: number | null; secti
   }, [companyId])
 
   const availableArtifacts = useMemo(() => catalog.filter(a => a.platforms.includes(platform)), [catalog, platform])
+  const readyArtifacts = availableArtifacts.filter(artifact => !collectorGated(artifact.status))
+  const waitingArtifacts = availableArtifacts.filter(artifact => collectorGated(artifact.status))
+  const buildable = useMemo(() => new Set(catalog.filter(artifact => !collectorGated(artifact.status)).map(artifact => artifact.id)), [catalog])
   const selectedRowBudget = catalog.filter(a => picked.includes(a.id)).reduce((sum, a) => sum + (a.max_rows || 0), 0)
   async function save() {
     if (!companyId) return
@@ -137,7 +159,7 @@ function TenantHunting({ companyId, section }: { companyId: number | null; secti
   }
   async function importResult() {
     if (!companyId || !upload) return
-    if (upload.size > 128 * 1024 * 1024) { setError("Архив превышает 128 МиБ"); return }
+    if (upload.size > 128 * 1024 * 1024) { setError("Архив превышает 128 МБ"); return }
     setBusy(true); setError(""); setSummary(null)
     try { const form = new FormData(); form.append("company_id", String(companyId)); form.append("file", upload); setSummary(await api("/api/threat-hunting/import", { method: "POST", body: form })); setRevision(r => r + 1); setTab("imports") }
     catch(e) { setError(e instanceof Error ? e.message : "Ошибка импорта") }
@@ -150,7 +172,7 @@ function TenantHunting({ companyId, section }: { companyId: number | null; secti
     {section === "hq" && <div className="grid gap-3 sm:grid-cols-3">
       <div className="rounded-lg border bg-card p-4"><p className="text-xs uppercase tracking-wide text-muted-foreground">Упаковщики</p><p className="mt-1 text-2xl font-semibold">{buildPlatforms.length}/2</p><p className="text-xs text-muted-foreground">{buildPlatforms.length ? buildPlatforms.join(" · ") : "не установлены"}</p></div>
       <div className="rounded-lg border bg-card p-4"><p className="text-xs uppercase tracking-wide text-muted-foreground">Профили</p><p className="mt-1 text-2xl font-semibold">{profiles.length}</p><p className="text-xs text-muted-foreground">для выбранной компании</p></div>
-      <div className="rounded-lg border bg-card p-4"><p className="text-xs uppercase tracking-wide text-muted-foreground">Лимиты</p><p className="mt-1 text-2xl font-semibold">128 МиБ</p><p className="text-xs text-muted-foreground">архив · 2 ГиБ хранения</p></div>
+      <div className="rounded-lg border bg-card p-4"><p className="text-xs uppercase tracking-wide text-muted-foreground">Лимиты</p><p className="mt-1 text-2xl font-semibold">128 МБ</p><p className="text-xs text-muted-foreground">архив · 2 ГБ хранения</p></div>
     </div>}
     <div className="flex flex-wrap items-center gap-2">
       {(collection ? [["profiles", "Сборщики"], ["campaigns", "Массовый сбор"], ["imports", "Импорт и история"]] as [Tab, string][] : []).map(([id, label]) => <Button key={id} variant={tab === id ? "default" : "ghost"} onClick={() => navigateTab(id)}>{label}</Button>)}
@@ -175,23 +197,24 @@ function TenantHunting({ companyId, section }: { companyId: number | null; secti
     {collection && <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-muted/30 p-3"><p className="text-sm"><b>Маршрут сбора:</b> 1. Создать → 2. Запустить на одном хосте или группе → 3. Загрузить ZIP → 4. Расследовать</p><div className="flex gap-2"><Button size="sm" variant="outline" onClick={() => navigateTab("profiles")}>Создать сборщик</Button><Button size="sm" variant="outline" onClick={() => setShowHelp(true)}>Инструкции GPO / Ansible</Button></div></div>}
     {showHelp && <HuntingCollectionGuide />}
     {!companyId && <p>Выберите компанию.</p>}
-    {error && <p role="alert" className="rounded-xl border border-destructive/40 p-3 text-sm text-destructive">{error}</p>}
+    {error && <div role="alert" className="relative rounded-xl border border-destructive/40 bg-destructive/10 p-3 pr-10 text-sm text-destructive"><button type="button" className="absolute top-2 right-2 rounded-md p-1" aria-label="Закрыть ошибку" onClick={() => setError("")}>×</button>{error}</div>}
     {section === "hq" && <Card><CardHeader><CardTitle>Быстрый запуск</CardTitle></CardHeader><CardContent className="grid gap-3 sm:grid-cols-2"><Button disabled={!companyId} onClick={() => navigateTab("profiles")}>Создать профиль сбора</Button><Button variant="outline" disabled={!companyId} onClick={() => navigateTab("imports")}>Открыть импорт и историю</Button></CardContent></Card>}
     {collection && tab === "profiles" && <>
       <HuntingCoverage />
       <Card><CardHeader><CardTitle>Новый профиль</CardTitle></CardHeader><CardContent className="space-y-4">
-        <div className="grid gap-3 sm:grid-cols-2"><label className="text-sm">Название<Input value={name} maxLength={120} onChange={e => setName(e.target.value)} /></label><label className="text-sm">ОС<select className="mt-1 block w-full rounded border bg-background p-2" value={platform} onChange={e => { setPlatform(e.target.value); setPicked(["host", "processes", "network"]) }}><option value="windows">Windows</option><option value="linux">Linux</option></select></label></div>
-        <div className="grid gap-2 sm:grid-cols-3">{availableArtifacts.map(a => { const gated = a.status === "candidate"; const evidenceOnly = ["linux_services", "linux_crontab", "linux_suid"].includes(a.id); return <label key={a.id} className={`flex gap-2 rounded-lg border p-3 text-sm ${gated ? "opacity-75" : ""}`}><input type="checkbox" disabled={gated} checked={picked.includes(a.id)} onChange={e => setPicked(e.target.checked ? [...picked, a.id] : picked.filter(x => x !== a.id))} /><span><strong>{a.title}</strong>{gated ? <span className="ml-2 text-xs text-amber-500">Ожидает проверки на Windows</span> : evidenceOnly ? <span className="ml-2 text-xs text-sky-600">Сбор доступен · анализ частичный</span> : <span className="ml-2 text-xs text-emerald-600">Доступно</span>}<span className="mt-1 block text-xs text-muted-foreground">{a.note}</span></span></label> })}</div>
-        <div className="flex flex-wrap gap-3"><label className="text-sm">Время, сек.<Input type="number" min={60} max={3600} value={timeout} onChange={e => setTimeout(Number(e.target.value))} /></label><label className="text-sm">Окно событий, дней (для будущих event-профилей)<Input type="number" min={1} max={30} value={days} onChange={e => setDays(Number(e.target.value))} /></label></div>
-        <p className="text-xs text-muted-foreground" role="status">Лимит нормализованных источников: {selectedRowBudget.toLocaleString("ru-RU")} / 90 000 строк. Лимит не гарантирует полноту сбора и не ограничивает объём чтения.</p>
-        <Button disabled={busy || selectedRowBudget > 90000 || !companyId || !name.trim() || !picked.length || timeout < 60 || timeout > 3600 || days < 1 || days > 30} onClick={() => void save()}>{busy ? "Сохранение…" : "Сохранить профиль"}</Button>
+        <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(220px,0.65fr)]"><label className="text-sm">Название<Input value={name} maxLength={120} onChange={e => setName(e.target.value)} /></label><label className="text-sm">Операционная система<select className="mt-1 block h-10 w-full rounded-lg border border-input bg-background px-3 py-2 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" value={platform} onChange={e => { setPlatform(e.target.value); setPicked(["host", "processes", "network"]) }}><option value="windows">Windows</option><option value="linux">Linux</option></select></label></div>
+        <div className="grid gap-2 sm:grid-cols-3">{readyArtifacts.map(a => <ArtifactChoice key={a.id} artifact={a} picked={picked} onChange={setPicked} />)}</div>
+        {waitingArtifacts.length > 0 && <details className="rounded-lg border p-3"><summary className="cursor-pointer text-sm font-medium">Пока не входят в сборщик · {waitingArtifacts.length}</summary><p className="mt-2 text-xs text-muted-foreground">Эти источники описаны в каталоге, но текущая сборка их не упаковывает. Включить их в профиль нельзя, пока сборщик не начнёт их собирать.</p><div className="mt-3 grid gap-2 sm:grid-cols-3">{waitingArtifacts.map(a => <ArtifactChoice key={a.id} artifact={a} picked={picked} onChange={setPicked} />)}</div></details>}
+        <div className="grid gap-3 sm:grid-cols-2"><label className="text-sm">Время, сек.<Input className="mt-1" type="number" min={60} max={3600} value={timeout} onChange={e => setTimeout(Number(e.target.value))} /></label><label className="text-sm">Окно событий, дней<Input className="mt-1" type="number" min={1} max={30} value={days} onChange={e => setDays(Number(e.target.value))} /></label></div>
+        <p className="rounded-lg bg-muted/50 p-3 text-xs leading-5 text-muted-foreground" role="status"><b className="text-foreground">Параметры:</b> время — максимальное ожидание завершения сборщика; окно событий — сколько последних дней EVTX отбирается по UTC; лимит — максимум строк нормализованного вывода, а не объём чтения и не гарантия полноты.<br />Лимит нормализованных источников: {selectedRowBudget.toLocaleString("ru-RU")} / 350 000 строк. Лимит не гарантирует полноту сбора и не ограничивает объём чтения.</p>
+        <Button disabled={busy || selectedRowBudget > 350000 || !companyId || !name.trim() || !picked.length || timeout < 60 || timeout > 3600 || days < 1 || days > 30} onClick={() => void save()}>{busy ? "Сохранение…" : "Сохранить профиль"}</Button>
       </CardContent></Card>
-      <section><div className="mb-2 flex items-center justify-between"><h2 className="text-lg font-semibold">Сохранённые профили</h2><span className="text-sm text-muted-foreground">{profiles.length}</span></div>{profiles.length === 0 ? <p className="rounded-xl border p-4 text-sm text-muted-foreground">Пока нет профилей.</p> : profiles.map(p => <div key={p.id} className="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3"><div><strong>{p.name}</strong><p className="text-xs text-muted-foreground">{p.platform} · {p.artifacts.length} сбора · {p.timeout_seconds} сек. · {p.event_days} дн.</p></div><div className="flex gap-2"><a className="self-center text-xs underline" href={`/api/threat-hunting/profiles/${p.id}/spec?company_id=${companyId}`}>JSON</a><Button size="sm" disabled={busy || !buildPlatforms.includes(p.platform) || p.artifacts.some(a => !(p.platform === "windows" ? ["host", "processes", "network", "services", "tasks", "startup"] : ["host", "processes", "network", "linux_services", "linux_crontab", "linux_suid"]).includes(a))} onClick={() => void build(p)}>{busy ? "Создание…" : "Скачать сборщик"}</Button><Button size="sm" variant="outline" disabled={busy} onClick={() => void removeProfile(p)}>Удалить</Button></div></div>)}</section>
+      <section><div className="mb-2 flex items-center justify-between"><h2 className="text-lg font-semibold">Сохранённые профили</h2><span className="text-sm text-muted-foreground">{profiles.length}</span></div>{profiles.length === 0 ? <p className="rounded-xl border p-4 text-sm text-muted-foreground">Пока нет профилей.</p> : profiles.map(p => <div key={p.id} className="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3"><div><strong>{p.name}</strong><p className="text-xs text-muted-foreground">{p.platform} · {p.artifacts.length} сбора · {p.timeout_seconds} сек. · {p.event_days} дн.</p></div><div className="flex gap-2"><a className="self-center text-xs underline" href={`/api/threat-hunting/profiles/${p.id}/spec?company_id=${companyId}`}>JSON</a><Button size="sm" disabled={busy || !buildPlatforms.includes(p.platform) || p.artifacts.some(a => !buildable.has(a))} onClick={() => void build(p)}>{busy ? "Создание…" : "Скачать сборщик"}</Button><Button size="sm" variant="outline" disabled={busy} onClick={() => void removeProfile(p)}>Удалить</Button></div></div>)}</section>
     </>}
     {collection && tab === "campaigns" && companyId && <div className="space-y-4"><div className="rounded-xl border bg-card p-4"><h2 className="font-semibold">Массовый сбор с нескольких хостов</h2><p className="mt-1 text-sm text-muted-foreground">Выберите профиль и список хостов, создайте задания сбора и отслеживайте прогресс. После получения архивов откройте результат для расследования; ошибочные задания можно повторить.</p></div><HuntingCampaigns companyId={companyId} profiles={profiles} onOpenResult={openInvestigation} /></div>}
     {!collection && companyId && <><HuntingDashboard mode={section === "hq" ? "hq" : section === "analytics" ? "analytics" : "investigations"} companyId={companyId} revision={revision} onOpenResult={openInvestigation} />{section === "investigations" && activeResult && <div id="hunting-investigation" className="space-y-3 rounded-lg border bg-card p-4"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">Расследование выбранного архива</h2><Button variant="outline" onClick={() => setActiveResult(null)}>Закрыть расследование</Button></div><HuntingResults key={activeResult} companyId={companyId} revision={revision} resultId={activeResult} onDeleted={resultsChanged} /></div>}</>}
     {collection && tab === "imports" && <>
-      <Card><CardHeader><CardTitle>Загрузка результата</CardTitle></CardHeader><CardContent className="flex flex-wrap items-end gap-3"><Input className="min-w-64 flex-1" aria-label="Архив результатов" type="file" accept=".zip" onChange={e => setUpload(e.target.files?.[0] || null)} /><Button disabled={busy || !companyId || !upload} onClick={() => void importResult()}>{busy ? "Проверка…" : "Проверить и сохранить"}</Button>{summary && <span className="text-sm text-muted-foreground">Прочитано строк: {summary.total_rows}</span>}</CardContent></Card>
+    {!collection && companyId && <><HuntingDashboard mode={section === "hq" ? "hq" : section === "analytics" ? "analytics" : "investigations"} companyId={companyId} revision={revision} onOpenResult={openInvestigation} onOpenHost={openHost} />{section === "investigations" && activeResult && <div id="hunting-investigation" className="space-y-3 rounded-lg border bg-card p-4"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{activeResult.length > 1 ? "Расследование хоста" : "Расследование выбранного архива"}</h2><Button variant="outline" onClick={() => setActiveResult(null)}>Закрыть расследование</Button></div><HuntingResults key={activeResult.join(",")} companyId={companyId} revision={revision} resultIds={activeResult} onDeleted={resultsChanged} /></div>}</>}
       {companyId && <HuntingResults key={companyId} companyId={companyId} revision={revision} historyOnly onOpenResult={openInvestigation} onDeleted={resultsChanged} />}
     </>}
       </div>

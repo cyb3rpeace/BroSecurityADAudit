@@ -14,7 +14,19 @@ export async function api<T>(url: string, options: RequestInit = {}): Promise<T>
     throw new ApiError(401, detail)
   }
   if (!response.ok) {
-    const detail = typeof data.detail === "string" ? data.detail : "Запрос отклонен"
+    const raw = data?.detail
+    const detail = typeof raw === "string"
+      ? raw
+      : Array.isArray(raw)
+        ? raw.map((item: unknown) => {
+            if (!item || typeof item !== "object") return String(item)
+            const value = item as { loc?: unknown[]; msg?: unknown }
+            const location = Array.isArray(value.loc) ? value.loc.filter(Boolean).join(" → ") : "запрос"
+            return `${location}: ${typeof value.msg === "string" ? value.msg : "недопустимое значение"}`
+          }).join("; ") || `HTTP ${response.status}`
+        : raw && typeof raw === "object" && "message" in raw
+          ? String((raw as { message?: unknown }).message || `HTTP ${response.status}`)
+          : `HTTP ${response.status}: запрос отклонён`
     throw new ApiError(response.status, detail)
   }
   return data as T

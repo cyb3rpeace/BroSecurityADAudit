@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { Bell, BookOpen, Bot, FileText, LayoutDashboard, LoaderCircle, Menu, Monitor, Network, Palette, Radar, Settings, Siren, Crosshair, Users, UserRound, Waypoints } from "lucide-react"
+import { Bell, BookOpen, Bot, FileText, LayoutDashboard, LoaderCircle, Menu, Monitor, Network, Palette, Radar, Settings, Siren, Crosshair, Users, UserRound, Waypoints, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -57,6 +57,9 @@ export function Shell() {
   const [bell, setBell] = useState(false)
   const [deliveryTick, setDeliveryTick] = useState(0)
   const [welcome, setWelcome] = useState(false)
+  const [dismissedDirectory, setDismissedDirectory] = useState("")
+  const [dismissedNotices, setDismissedNotices] = useState<Set<number>>(() => new Set())
+  const directoryBanner = app.directory && !app.directory.ok ? `Каталог не отвечает. ${app.directory.detail || "Проверьте LDAP в настройках."}` : ""
   const [userMenu, setUserMenu] = useState(false)
   const userBox = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -120,15 +123,15 @@ export function Shell() {
               const Icon = item.icon
               if (item.id === "hunting") return <div key={item.id} className="mb-2">
                 <div className="flex items-center gap-1">
-                  <Button variant={app.view.startsWith("hunting") ? "secondary" : "ghost"} className="min-w-0 flex-1 justify-start" aria-expanded={huntingExpanded} aria-controls="hunting-subnav" onClick={() => { setHuntingExpanded(app.view.startsWith("hunting") ? !huntingExpanded : true); choose("hunting") }}><Icon />Threat Hunting</Button>
+                  <Button variant={app.view.startsWith("hunting") ? "secondary" : "ghost"} className="min-w-0 flex-1 justify-start dark:data-[state=active]:bg-primary/20 dark:data-[state=active]:text-primary-foreground dark:hover:bg-accent/70 dark:hover:text-accent-foreground" aria-expanded={huntingExpanded} aria-controls="hunting-subnav" onClick={() => { setHuntingExpanded(app.view.startsWith("hunting") ? !huntingExpanded : true); choose("hunting") }}><Icon />Threat Hunting</Button>
                   
                 </div>
                 {huntingExpanded && <nav id="hunting-subnav" aria-label="Разделы Threat Hunting" className="ml-4 mt-1 space-y-1 border-l pl-2">
-                  {([ ["hunting", "Штаб безопасности"], ["hunting-investigations", "Анализ и расследования"], ["hunting-analytics", "Аналитика и отчёты"], ["hunting-collection", "Сбор и импорт"] ] as [View, string][]).map(([id, label]) => <Button key={id} variant={app.view === id ? "secondary" : "ghost"} aria-current={app.view === id ? "page" : undefined} className="h-auto min-h-9 w-full justify-start whitespace-normal py-2 text-left text-xs" onClick={() => choose(id)}>{label}</Button>)}
+                  {([ ["hunting", "Штаб безопасности"], ["hunting-investigations", "Анализ и расследования"], ["hunting-analytics", "Аналитика и отчёты"], ["hunting-collection", "Сбор и импорт"] ] as [View, string][]).map(([id, label]) => <Button key={id} variant={app.view === id ? "secondary" : "ghost"} aria-current={app.view === id ? "page" : undefined} className="h-auto min-h-9 w-full justify-start whitespace-normal py-2 text-left text-xs dark:data-[state=active]:bg-primary/25 dark:data-[state=active]:text-primary-foreground dark:hover:bg-accent/70 dark:hover:text-accent-foreground" onClick={() => choose(id)}>{label}</Button>)}
                 </nav>}
               </div>
               return (
-                <Button key={item.id} variant={app.view === item.id ? "secondary" : "ghost"} className="mb-1 w-full justify-start" onClick={() => choose(item.id)}>
+                <Button key={item.id} variant={app.view === item.id ? "secondary" : "ghost"} className="mb-1 w-full justify-start dark:data-[state=active]:bg-primary/20 dark:data-[state=active]:text-primary-foreground dark:hover:bg-accent/70 dark:hover:text-accent-foreground" onClick={() => choose(item.id)}>
                   <Icon />
                   {app.t("nav." + item.id)}
                 </Button>
@@ -141,7 +144,7 @@ export function Shell() {
         {PINNED.map((item) => {
           const Icon = item.icon
           return (
-            <Button key={item.id} variant={app.view === item.id ? "secondary" : "ghost"} className="w-full justify-start" onClick={() => choose(item.id)}>
+            <Button key={item.id} variant={app.view === item.id ? "secondary" : "ghost"} className="w-full justify-start dark:data-[state=active]:bg-primary/20 dark:data-[state=active]:text-primary-foreground dark:hover:bg-accent/70 dark:hover:text-accent-foreground" onClick={() => choose(item.id)}>
               <Icon />
               {app.t("nav." + item.id)}
             </Button>
@@ -203,20 +206,30 @@ export function Shell() {
         </header>
         <main className="p-3 pb-24 md:p-5">
           {app.companySwitching ? <div className="mb-3 flex items-center gap-2 rounded-xl border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-sm text-sky-700 dark:text-sky-300" role="status"><LoaderCircle className="size-4 animate-spin" /> Загружаем изолированный контекст выбранной компании…</div> : null}
-          {app.directory && !app.directory.ok ? (
-            <div className="mb-3 rounded-xl border border-red-500/50 bg-red-500/10 px-3 py-2 text-sm">Каталог не отвечает. {app.directory.detail || "Проверьте LDAP в настройках."}</div>
+          {app.directory && !app.directory.ok && dismissedDirectory !== directoryBanner ? (
+            <div className="relative mb-3 rounded-xl border border-red-500/50 bg-red-500/10 px-3 py-2 pr-10 text-sm">
+              <button type="button" className="text-muted-foreground hover:text-foreground absolute top-2 right-2 z-10 rounded-md p-1" aria-label="Закрыть предупреждение" onClick={() => setDismissedDirectory(directoryBanner)}>
+                <X className="size-4" />
+              </button>
+              Каталог не отвечает. {app.directory.detail || "Проверьте LDAP в настройках."}
+            </div>
           ) : null}
-          {app.notices.filter((row) => !row.read && row.kind === "error").slice(0, 2).map((row) => (
-            <button key={row.id} type="button" className="mb-3 block w-full rounded-xl border border-red-500/50 bg-red-500/10 px-3 py-2 text-left text-sm" onClick={() => app.setView("notices")}>
-              <span className="font-medium">{row.title}</span>
-              <span className="text-muted-foreground mt-1 block text-xs">{row.body}</span>
-            </button>
+          {app.notices.filter((row) => !row.read && row.kind === "error" && !dismissedNotices.has(row.id)).slice(0, 2).map((row) => (
+            <div key={row.id} className="relative mb-3 rounded-xl border border-red-500/50 bg-red-500/10 px-3 py-2 pr-10 text-left text-sm">
+              <button type="button" className="text-muted-foreground hover:text-foreground absolute top-2 right-2 z-10 rounded-md p-1" aria-label="Закрыть уведомление" onClick={(event) => { event.stopPropagation(); setDismissedNotices((current) => new Set(current).add(row.id)); void app.markNotice(row.id).catch(() => undefined) }}>
+                <X className="size-4" />
+              </button>
+              <button type="button" className="block w-full text-left" onClick={() => app.setView("notices")}>
+                <span className="font-medium">{row.title}</span>
+                <span className="text-muted-foreground mt-1 block text-xs">{row.body}</span>
+              </button>
+            </div>
           ))}
           {pages[app.view]}
         </main>
       </div>
-      {app.view !== "scan" && app.live && (app.liveStatus === "running" || app.liveStatus === "queued" || app.liveStatus === "failed" || (app.live.modules || []).some((item) => item.state === "error")) ? (
-        <ScanDock data={app.live} fault={app.liveStatus === "failed" || (app.live.modules || []).some((item) => item.state === "error")} onOpen={() => app.setView("scan")} />
+      {app.view !== "scan" && app.live && (app.liveStatus === "running" || app.liveStatus === "queued" || app.liveStatus === "failed") ? (
+        <ScanDock data={app.live} fault={app.liveStatus === "failed"} onOpen={() => app.setView("scan")} />
       ) : null}
       <Sheet open={menu} onOpenChange={setMenu}>
         <SheetContent side="left" className="w-72">
@@ -304,7 +317,7 @@ function ThemePalette() {
       {open ? (
         <div className="bg-popover absolute right-0 z-40 mt-2 w-44 rounded-lg border p-1">
           {(["dark", "light"] as Theme[]).map((theme) => (
-            <Button key={theme} variant={app.theme === theme ? "secondary" : "ghost"} className="w-full justify-start" onClick={() => { app.setTheme(theme); setOpen(false) }}>
+            <Button key={theme} variant={app.theme === theme ? "secondary" : "ghost"} className="w-full justify-start dark:data-[state=active]:bg-primary/20 dark:data-[state=active]:text-primary-foreground dark:hover:bg-accent/70 dark:hover:text-accent-foreground" onClick={() => { app.setTheme(theme); setOpen(false) }}>
               <span className={"size-3 rounded-full " + (theme === "dark" ? "bg-zinc-700" : theme === "light" ? "bg-white ring-1 ring-zinc-300" : "bg-pink-500")} />
               {app.t("theme." + theme)}
             </Button>
